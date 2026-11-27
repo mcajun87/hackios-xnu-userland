@@ -2,17 +2,26 @@
  * SPDX-License-Identifier: MIT
  */
 
-static void *compute_state_for(struct rwa_compute *compute, const unsigned block[3],
-                               const struct rwa_yuv_key *yuv,
-                               char *why, size_t why_size);
+#include "air_metal_reflection.h"
 
-struct rwa_compute *
-rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
-                   const char *entry, struct rwa_compute_info *info,
-                   char *why, size_t why_size)
+static void *compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
+                                  const struct rwa_yuv_key *yuv, const unsigned ib_dim[2],
+                                  const struct rwa_grid_split *split, char *why, size_t why_size);
+
+static void *
+compute_state_for(struct rwa_compute *compute, const unsigned block[3],
+                  const struct rwa_yuv_key *yuv, char *why, size_t why_size)
 {
-   RWA_LOCKED;
-   if (!bitcode || size < 4) {
+   return compute_state_for_ib(compute, block, yuv, NULL, NULL, why, why_size);
+}
+
+static struct rwa_compute *
+compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+                const char *entry, const struct rwa_stitched_kernel *kernel,
+                bool deferred, struct rwa_compute_info *info, char *why,
+                size_t why_size)
+{
+   if (!kernel && (!bitcode || size < 4)) {
       say(why, why_size, "%zu bytes is not a shader module", size);
       return NULL;
    }
@@ -25,25 +34,13 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
    compute->device = device;
    compute->mem_ctx = ralloc_context(NULL);
 
-   /* Function constants are taken as zero. There is nothing to take them from: Metal's
-    * specialization goes through -[MTLFunction newFunctionWithConstantValues:], which
-    * is one of the methods that run inside Metal's own classes through a nil compiler
-    * and return nil before a driver sees them (docs/metal.md 10.7). A module that needs
-    * real values will say so -- the translator refuses what it cannot fold.
-    */
-   struct air_constant_value *constants;
-   unsigned num_constants =
+   struct air_constant_value *constants = NULL;
+   unsigned num_constants = kernel ? 0 :
       air_module_function_constants(compute->mem_ctx, bitcode, size, &constants);
-
-   /* library_wrapper is false, unlike air_run --library: a wrapped air.visible function
-    * is a shader made up to be measurable, not a pipeline anyone can dispatch. Metal
-    * stitches those into a caller at pipeline time (air.stitching_info), which this
-    * frontend does not implement, and a driver asked to make a compute pipeline out of
-    * one should be told that rather than handed a wrapper.
-    */
    const struct air_to_nir_options options = {
       .constants = constants,
       .num_constants = num_constants,
+      .kernel = (const struct air_stitched_kernel *)kernel,
    };
    const char *error;
    compute->nir = air_to_nir(compute->mem_ctx, bitcode, size, entry, &options,
@@ -154,18 +151,118 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
                       &compute->caps.argbuf_mask, why, why_size) != 0)
       goto fail;
 
+   /* (kept for a translation of its own: an imageblock size, or a part of a split grid,
+    * which only a kernel that reads its threadgroup needs) */
+   if ((compute->info.imageblock_data_size > 0 || !compute->info.group_free) && bitcode && size >= 4) {
+      compute->bitcode_copy = malloc(size);
+      if (compute->bitcode_copy) {
+         memcpy(compute->bitcode_copy, bitcode, size);
+         compute->bitcode_size = size;
+         compute->entry_copy = entry ? strdup(entry) : NULL;
+      }
+   }
+
    /* The hardware pipeline reports the limit of the same variable-workgroup
-    * CSO that dispatch will use. Softpipe requires a fixed block at dispatch. */
-   if (!device->software && !compute_state_for(compute, NULL, &compute->yuv, why, why_size))
-      goto fail;
+    * CSO that dispatch will use. Deferred pipelines compile their CSO on first
+    * dispatch or materialization; softpipe always requires a fixed block at dispatch. */
+   if (!device->software && !deferred) {
+      RWA_LOCKED;
+      if (!compute_state_for(compute, NULL, &compute->yuv, why, why_size))
+         goto fail;
+   }
    if (info)
       *info = compute->caps;
    return compute;
 
 fail:
+   free(compute->bitcode_copy);
+   free(compute->entry_copy);
    ralloc_free(compute->mem_ctx);
    free(compute);
    return NULL;
+}
+
+struct rwa_compute *
+rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+                   const char *entry, struct rwa_compute_info *info,
+                   char *why, size_t why_size)
+{
+   return compute_create(device, bitcode, size, entry, NULL, false, info, why,
+                         why_size);
+}
+
+struct rwa_compute *
+rwa_compute_create_deferred(struct rwa_device *device, const void *bitcode,
+                            size_t size, const char *entry,
+                            struct rwa_compute_info *info, char *why,
+                            size_t why_size)
+{
+   return compute_create(device, bitcode, size, entry, NULL, true, info, why,
+                         why_size);
+}
+
+int
+rwa_compute_materialize(struct rwa_compute *compute, struct rwa_compute_info *info,
+                        char *why, size_t why_size)
+{
+   RWA_LOCKED;
+   if (!compute) {
+      say(why, why_size, "compute materialize requires a pipeline");
+      return -1;
+   }
+   if (!compute->device->software && !compute->cso &&
+       !compute_state_for(compute, NULL, &compute->yuv, why, why_size))
+      return -1;
+   if (info)
+      *info = compute->caps;
+   return 0;
+}
+
+_Static_assert(sizeof(struct rwa_stitched_kernel) == sizeof(struct air_stitched_kernel) &&
+               sizeof(struct rwa_stitch_input) == sizeof(struct air_stitch_input) &&
+               offsetof(struct rwa_stitched_kernel, inputs) ==
+                  offsetof(struct air_stitched_kernel, inputs) &&
+               offsetof(struct rwa_stitch_input, byte_offset) ==
+                  offsetof(struct air_stitch_input, byte_offset), "stitch kernel ABI differs");
+
+struct rwa_compute *
+rwa_compute_create_stitched(struct rwa_device *device,
+                            const struct rwa_stitched_kernel *kernel,
+                            struct rwa_compute_info *info, char *why, size_t why_size)
+{
+   if (!kernel) {
+      say(why, why_size, "missing stitched kernel graph");
+      return NULL;
+   }
+   return compute_create(device, NULL, 0, NULL, kernel, false, info, why,
+                         why_size);
+}
+
+int
+rwa_compute_get_reflection(struct rwa_compute *compute,
+                           const struct rwa_compute_reflection **out,
+                           char *why, size_t why_size)
+{
+   if (out)
+      *out = NULL;
+   if (!compute || !out) {
+      say(why, why_size, "compute reflection requires a pipeline and an output pointer");
+      return -1;
+   }
+   if (!compute->info.reflection) {
+      say(why, why_size, "%s", compute->info.reflection_error ?
+                              compute->info.reflection_error :
+                              "the pipeline has no compute argument metadata");
+      return -1;
+   }
+   *out = compute->info.reflection;
+   return 0;
+}
+
+unsigned
+rwa_compute_imageblock_data_size(struct rwa_compute *compute)
+{
+   return compute ? compute->info.imageblock_data_size : 0;
 }
 
 /* Unbound before it is deleted, always. A Gallium context keeps a pointer to the state
@@ -194,6 +291,9 @@ rwa_compute_destroy(struct rwa_compute *compute)
       return;
    if (compute->cso)
       delete_compute_state(compute->device, compute->cso);
+   for (unsigned i = 0; i < ARRAY_SIZE(compute->split_states); i++)
+      if (compute->split_states[i].cso)
+         delete_compute_state(compute->device, compute->split_states[i].cso);
    /* and the states built for the samplers the shader declared itself. Nothing is
     * unbound first, for the reason rwa_sampler_destroy gives: a dispatch leaves
     * nothing of its own bound.
@@ -202,6 +302,8 @@ rwa_compute_destroy(struct rwa_compute *compute)
       if (compute->own_sampler[i])
          compute->device->pipe->delete_sampler_state(compute->device->pipe,
                                                      compute->own_sampler[i]);
+   free(compute->bitcode_copy);
+   free(compute->entry_copy);
    ralloc_free(compute->mem_ctx);
    free(compute);
 }
@@ -210,8 +312,9 @@ rwa_compute_destroy(struct rwa_compute *compute)
  * Softpipe's TGSI path requires a fixed block, so it recompiles on size changes.
  * Compile a clone because the driver takes ownership of the input NIR. */
 static void *
-compute_state_for(struct rwa_compute *compute, const unsigned block[3],
-                  const struct rwa_yuv_key *yuv, char *why, size_t why_size)
+compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
+                     const struct rwa_yuv_key *yuv, const unsigned ib_dim[2],
+                     const struct rwa_grid_split *split, char *why, size_t why_size)
 {
    struct rwa_device *device = compute->device;
    if (device->software && yuv->mask) {
@@ -219,22 +322,91 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3],
       return NULL;
    }
 
-   if (compute->cso && memcmp(&compute->yuv, yuv, sizeof(*yuv)) == 0 && (!device->software ||
-       (compute->cso_block[0] == block[0] && compute->cso_block[1] == block[1] &&
-        compute->cso_block[2] == block[2])))
+   unsigned eff_ib[2] = { 0, 0 };
+   if (compute->info.imageblock_data_size > 0 && ib_dim && (ib_dim[0] || ib_dim[1])) {
+      unsigned w = ib_dim[0] ? ib_dim[0] : (block ? block[0] : 0);
+      unsigned h = ib_dim[1] ? ib_dim[1] : (block ? block[1] : 0);
+      if (!block || w != block[0] || h != block[1]) {
+         eff_ib[0] = w;
+         eff_ib[1] = h;
+      }
+   }
+
+   /* (the variable state first: what its registers let in decides whether this threadgroup
+    * needs a state of its own) */
+   if (!device->software && block && !compute->variable_max &&
+       !compute_state_for_ib(compute, NULL, yuv, ib_dim, NULL, why, why_size))
+      return NULL;
+
+   if (split) {
+      for (unsigned i = 0; i < ARRAY_SIZE(compute->split_states); i++)
+         if (compute->split_states[i].cso &&
+             memcmp(&compute->split_states[i].split, split, sizeof(*split)) == 0 &&
+             memcmp(compute->split_states[i].block, block, sizeof(compute->split_states[i].block)) == 0 &&
+             compute->split_states[i].ib_dim[0] == eff_ib[0] && compute->split_states[i].ib_dim[1] == eff_ib[1] &&
+             memcmp(&compute->split_states[i].yuv, yuv, sizeof(*yuv)) == 0)
+            return compute->split_states[i].cso;
+   }
+
+   unsigned threads = block ? block[0] * block[1] * block[2] : 0;
+   bool fixed = split || device->software ||
+                (block && compute->variable_max && threads > compute->variable_max);
+
+   if (!split && compute->cso && memcmp(&compute->yuv, yuv, sizeof(*yuv)) == 0 &&
+       compute->cso_ib_dim[0] == eff_ib[0] && compute->cso_ib_dim[1] == eff_ib[1] &&
+       compute->cso_fixed == fixed &&
+       (!fixed ||
+        (compute->cso_block[0] == block[0] && compute->cso_block[1] == block[1] &&
+         compute->cso_block[2] == block[2])))
       return compute->cso;
 
-   if (compute->cso) {
+   if (!split && compute->cso) {
       delete_compute_state(device, compute->cso);
       compute->cso = NULL;
    }
 
-   nir_shader *cs = nir_shader_clone(NULL, compute->nir);
+   nir_shader *cs = NULL;
+   if (split && !compute->bitcode_copy) {
+      say(why, why_size, "%s: no copy of the kernel's bitcode to translate a part of a split grid with",
+          compute->info.entry_point ? compute->info.entry_point : "the shader");
+      return NULL;
+   }
+   if ((eff_ib[0] || eff_ib[1] || split) && compute->bitcode_copy) {
+      struct air_grid_split air_split;
+      void *tmp_ctx = ralloc_context(NULL);
+      struct air_constant_value *constants = NULL;
+      unsigned num_constants =
+         air_module_function_constants(tmp_ctx, compute->bitcode_copy,
+                                       compute->bitcode_size, &constants);
+      if (split)
+         memcpy(&air_split, split, sizeof(air_split));
+      const struct air_to_nir_options ib_opts = {
+         .constants = constants,
+         .num_constants = num_constants,
+         .imageblock_width = eff_ib[0],
+         .imageblock_height = eff_ib[1],
+         .split = split ? &air_split : NULL,
+      };
+      struct air_shader_info ib_info;
+      const char *ib_err = NULL;
+      nir_shader *ib_nir = air_to_nir(tmp_ctx, compute->bitcode_copy, compute->bitcode_size,
+                                      compute->entry_copy, &ib_opts, device->nir_options,
+                                      &ib_info, &ib_err);
+      if (!ib_nir) {
+         say(why, why_size, "%s", ib_err ? ib_err : "imageblock re-translation failed");
+         ralloc_free(tmp_ctx);
+         return NULL;
+      }
+      cs = nir_shader_clone(NULL, ib_nir);
+      ralloc_free(tmp_ctx);
+   } else {
+      cs = nir_shader_clone(NULL, compute->nir);
+   }
    if (!cs) {
       say(why, why_size, "out of memory compiling the shader");
       return NULL;
    }
-   if (device->software) {
+   if (fixed) {
       cs->info.workgroup_size[0] = block[0];
       cs->info.workgroup_size[1] = block[1];
       cs->info.workgroup_size[2] = block[2];
@@ -242,6 +414,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3],
    }
 
    if (!lower_yuv(cs, yuv, why, why_size) ||
+       !lower_rgb2p_samples(cs, &compute->info, yuv, why, why_size) ||
        !lower_half_for_backend(cs, device, &compute->info, why, why_size)) {
       ralloc_free(cs);
       return NULL;
@@ -272,10 +445,21 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3],
          delete_compute_state(device, cso);
          return NULL;
       }
-      compute->caps.max_threads_per_group = MIN2(compute->caps.max_threads_per_group,
-                                                 si.max_threads);
-      if (si.preferred_simd_size)
-         compute->caps.thread_execution_width = si.preferred_simd_size;
+      if (fixed && threads > si.max_threads) {
+         say(why, why_size, "%s: compiled for %ux%ux%u threads in a threadgroup, the shader "
+                            "still takes at most %u", compute->info.entry_point ?
+                            compute->info.entry_point : "the shader", block[0], block[1],
+             block[2], si.max_threads);
+         delete_compute_state(device, cso);
+         return NULL;
+      }
+      if (!fixed)
+         compute->variable_max = si.max_threads;
+      if (!split) {
+         compute->caps.max_threads_per_group = MIN2(device->max_threads_per_group, si.max_threads);
+         if (si.preferred_simd_size)
+            compute->caps.thread_execution_width = si.preferred_simd_size;
+      }
    } else if (si.max_threads && block[0] * block[1] * block[2] > si.max_threads) {
       say(why, why_size, "this dispatch asks for %u threads in a threadgroup and the "
                          "compiled shader takes at most %u: it uses too many "
@@ -285,9 +469,25 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3],
       return NULL;
    }
 
+   if (split) {
+      unsigned i = compute->split_next++ % ARRAY_SIZE(compute->split_states);
+
+      if (compute->split_states[i].cso)
+         delete_compute_state(device, compute->split_states[i].cso);
+      compute->split_states[i].cso = cso;
+      compute->split_states[i].split = *split;
+      memcpy(compute->split_states[i].block, block, sizeof(compute->split_states[i].block));
+      compute->split_states[i].ib_dim[0] = eff_ib[0];
+      compute->split_states[i].ib_dim[1] = eff_ib[1];
+      compute->split_states[i].yuv = *yuv;
+      return cso;
+   }
    compute->cso = cso;
+   compute->cso_fixed = fixed;
    compute->yuv = *yuv;
-   if (device->software) {
+   compute->cso_ib_dim[0] = eff_ib[0];
+   compute->cso_ib_dim[1] = eff_ib[1];
+   if (fixed) {
       compute->cso_block[0] = block[0];
       compute->cso_block[1] = block[1];
       compute->cso_block[2] = block[2];

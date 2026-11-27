@@ -18,6 +18,7 @@
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -28,6 +29,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -37,6 +39,163 @@
 #else
 #define STRIP_FN(p) ((uintptr_t)(p))
 #endif
+
+extern uint32_t IOSurfaceGetID(IOSurfaceRef buffer);
+extern int IOSurfaceLock(IOSurfaceRef buffer, uint32_t options, uint32_t *seed);
+extern void *IOSurfaceGetBaseAddress(IOSurfaceRef buffer);
+extern void *IOSurfaceGetBaseAddressOfPlane(IOSurfaceRef buffer, size_t plane);
+extern size_t IOSurfaceGetWidth(IOSurfaceRef buffer);
+extern size_t IOSurfaceGetHeight(IOSurfaceRef buffer);
+extern size_t IOSurfaceGetAllocSize(IOSurfaceRef buffer);
+
+/* ---- CPU reads of an IOSurface wait for pending GPU writes ---------------------------------------
+ *
+ * A processor lock or base-address lookup on a surface must stand on the far side of the GPU
+ * commit that last wrote it; on unified memory that ordering is the driver's contract. The still
+ * pipeline's encoder reads the fusion output surface on the CPU, and when the still commits queue
+ * behind cold-start work the read landed before the write (first photo black; see
+ * kernel-12377-say16-ubo12). libAnnibaleMetal records, per surface, the newest commit touching it
+ * and exports annibale_surface_writes_wait; processes without the driver resolve nothing and run
+ * unchanged. */
+
+static void say(const char *format, ...);
+static void (*pending_writes_wait)(uint32_t sid);
+static unsigned pwrite_log_count;
+
+/* Name the frame that called the interposed function: first frame outside this dylib. */
+static const char *
+pwrite_caller(void)
+{
+	static char name[160];
+	void *pcs[8];
+	int n = backtrace(pcs, 8);
+
+	if (n <= 0) {
+		return "?";
+	}
+	const void *self = NULL;
+	{
+		Dl_info info;
+		if (dladdr((const void *)&pwrite_log_count, &info)) {
+			self = info.dli_fbase;
+		}
+	}
+	for (int i = 1; i < n; i++) {
+		Dl_info info;
+		if (!dladdr(pcs[i], &info) || info.dli_fbase == self) {
+			continue;
+		}
+		if (info.dli_sname != NULL) {
+			snprintf(name, sizeof(name), "%s", info.dli_sname);
+		} else if (info.dli_fname != NULL) {
+			snprintf(name, sizeof(name), "%s+%#lx", info.dli_fname,
+			    (uintptr_t)pcs[i] - (uintptr_t)info.dli_fbase);
+		}
+		return name;
+	}
+	return "?";
+}
+
+static void
+wait_pending_writes(IOSurfaceRef sf, const char *how)
+{
+	if (sf == NULL) {
+		return;
+	}
+	uint32_t sid = IOSurfaceGetID(sf);
+	BOOL is_emit = how != NULL && how[0] == 'e';
+	if (is_emit || pwrite_log_count < 32) {
+		pwrite_log_count++;
+		say("annibale: media: pwrite call %s surf=%u by %s\n", how, sid, pwrite_caller());
+	}
+	if (pending_writes_wait == NULL) {
+		/* The driver may load after the first lock; retry until it answers. */
+		pending_writes_wait = dlsym(RTLD_DEFAULT, "annibale_surface_writes_wait");
+		if (pending_writes_wait == NULL) {
+			return;
+		}
+	}
+	uint64_t start = mach_absolute_time();
+	pending_writes_wait(sid);
+	uint64_t waited = mach_absolute_time() - start;
+	if (waited > 0) {
+		static mach_timebase_info_data_t tb;
+		if (tb.denom == 0) {
+			mach_timebase_info(&tb);
+		}
+		unsigned us = (unsigned)(waited * tb.numer / tb.denom / 1000);
+		if (us > 100) {
+			say("annibale: media: pwrite surf=%u wait=%uus\n", sid, us);
+		}
+	}
+}
+
+static void
+fourcc_text(uint32_t value, char text[5])
+{
+	if (value == 0) {
+		memcpy(text, "----", 5);
+		return;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned char c = (unsigned char)(value >> (24 - i * 8));
+		text[i] = c >= 0x20 && c <= 0x7e ? (char)c : '?';
+	}
+	text[4] = '\0';
+}
+
+static CVReturn
+watched_CVPixelBufferLockBaseAddress(CVPixelBufferRef pixelBuffer, CVOptionFlags lockFlags)
+{
+	wait_pending_writes(CVPixelBufferGetIOSurface(pixelBuffer), "cvpb-lock");
+	return CVPixelBufferLockBaseAddress(pixelBuffer, lockFlags);
+}
+
+static void *
+watched_CVPixelBufferGetBaseAddress(CVPixelBufferRef pixelBuffer)
+{
+	wait_pending_writes(CVPixelBufferGetIOSurface(pixelBuffer), "cvpb-base");
+	return CVPixelBufferGetBaseAddress(pixelBuffer);
+}
+
+static void *
+watched_CVPixelBufferGetBaseAddressOfPlane(CVPixelBufferRef pixelBuffer, size_t planeIndex)
+{
+	wait_pending_writes(CVPixelBufferGetIOSurface(pixelBuffer), "cvpb-plane");
+	return CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, planeIndex);
+}
+
+static int
+watched_IOSurfaceLock(IOSurfaceRef buffer, uint32_t options, uint32_t *seed)
+{
+	wait_pending_writes(buffer, "surf-lock");
+	return IOSurfaceLock(buffer, options, seed);
+}
+
+static void *
+watched_IOSurfaceGetBaseAddress(IOSurfaceRef buffer)
+{
+	wait_pending_writes(buffer, "surf-base");
+	return IOSurfaceGetBaseAddress(buffer);
+}
+
+static void *
+watched_IOSurfaceGetBaseAddressOfPlane(IOSurfaceRef buffer, size_t plane)
+{
+	wait_pending_writes(buffer, "surf-plane");
+	return IOSurfaceGetBaseAddressOfPlane(buffer, plane);
+}
+
+__attribute__((used)) static const struct {
+	const void *ours, *theirs;
+} lock_interpose[] __attribute__((section("__DATA,__interpose"))) = {
+	{ watched_CVPixelBufferLockBaseAddress, CVPixelBufferLockBaseAddress },
+	{ watched_CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddress },
+	{ watched_CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBaseAddressOfPlane },
+	{ watched_IOSurfaceLock, IOSurfaceLock },
+	{ watched_IOSurfaceGetBaseAddress, IOSurfaceGetBaseAddress },
+	{ watched_IOSurfaceGetBaseAddressOfPlane, IOSurfaceGetBaseAddressOfPlane },
+};
 
 static void
 say(const char *format, ...)
@@ -59,6 +218,8 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
 
 static uintptr_t slide;
+
+#include "inject_media_mg.inc"
 
 /* +[BWCoreImageFilterRenderer prewarmPortraitFilterVersion:semanticStyleFilters:] */
 static void
@@ -96,7 +257,6 @@ shared_vendor_with_func(id self, SEL selector, void *func)
 		func = (void *)annibale_camera_device_create;
 		say("annibale: media: supplying annibale_camera_device_create to sharedCaptureDeviceVendor\n");
 	}
-	*(int *)(0x1ecd7b640UL + slide) = 2; /* CoreMedia fig_notes = stderr */
 	return ((id (*)(id, SEL, void *))original_shared_vendor_with_func)(self, selector, func);
 }
 
@@ -322,6 +482,48 @@ is_node(id node, const char *name)
 	return node != nil && strcmp(object_getClassName(node), name) == 0;
 }
 
+static void
+emit_image_format(id node, CVImageBufferRef img, unsigned surf, unsigned seq)
+{
+	uint32_t fmt = 0;
+	char fmt_text[5] = "----";
+	size_t pc = 0, shown = 0, w[3] = { 0 }, h[3] = { 0 }, stride[3] = { 0 };
+	size_t ep_left = 0, ep_right = 0, ep_top = 0, ep_bottom = 0;
+	size_t sw = 0, sh = 0, alloc = 0;
+
+	if (img != NULL) {
+		fmt = CVPixelBufferGetPixelFormatType(img);
+		pc = CVPixelBufferGetPlaneCount(img);
+		shown = pc == 0 ? 1 : pc;
+		if (shown > 3) {
+			shown = 3;
+		}
+		for (size_t i = 0; i < shown; i++) {
+			if (pc == 0) {
+				w[i] = CVPixelBufferGetWidth(img);
+				h[i] = CVPixelBufferGetHeight(img);
+				stride[i] = CVPixelBufferGetBytesPerRow(img);
+			} else {
+				w[i] = CVPixelBufferGetWidthOfPlane(img, i);
+				h[i] = CVPixelBufferGetHeightOfPlane(img, i);
+				stride[i] = CVPixelBufferGetBytesPerRowOfPlane(img, i);
+			}
+		}
+		CVPixelBufferGetExtendedPixels(img, &ep_left, &ep_right, &ep_top, &ep_bottom);
+		IOSurfaceRef sf = CVPixelBufferGetIOSurface(img);
+		if (sf != NULL) {
+			sw = IOSurfaceGetWidth(sf);
+			sh = IOSurfaceGetHeight(sf);
+			alloc = IOSurfaceGetAllocSize(sf);
+		}
+		fourcc_text(fmt, fmt_text);
+	}
+	say("annibale: media: emitfmt %s img=%p fmt=%s/%08x pc=%zu p0=%zux%zur%zu p1=%zux%zur%zu p2=%zux%zur%zu more=%zu surf=%u sw=%zu sh=%zu alloc=%zu ep=%zu,%zu,%zu,%zu seq=%u\n",
+	    object_getClassName(node), img, fmt_text, fmt, pc,
+	    w[0], h[0], stride[0], w[1], h[1], stride[1], w[2], h[2], stride[2],
+	    pc > shown ? pc - shown : 0, surf, sw, sh, alloc, ep_left, ep_right, ep_top, ep_bottom, seq);
+}
+
 /*
  * How long a photograph's encoding took, from the picture handed to the photo encoder node to the one
  * it hands on (HEVC in software, see register_hevc_encoder below: the slowest step of a photograph).
@@ -330,23 +532,29 @@ static void
 time_photo_encoder(id output, CMSampleBufferRef sample_buffer)
 {
 	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buffer);
+	id node = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("node"));
 	static uint64_t began;
 	static mach_timebase_info_data_t timebase;
 	id connection, input;
 
-	if (image == NULL || CVPixelBufferGetWidth(image) < 2000) {
-		return;                 /* not a photograph */
-	}
-	if (is_node(((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("node")), "BWPhotoEncoderNode")) {
+	if (is_node(node, "BWPhotoEncoderNode")) {
 		if (began != 0) {
 			if (timebase.denom == 0) {
 				mach_timebase_info(&timebase);
 			}
-			say("annibale: mediaserverd: a photograph of %zux%zu encoded in %.0f ms\n", CVPixelBufferGetWidth(image),
-			    CVPixelBufferGetHeight(image), (double)(mach_absolute_time() - began) * timebase.numer / timebase.denom / 1e6);
+			size_t blk_len = block != NULL ? CMBlockBufferGetDataLength(block) : 0;
+			size_t w = image != NULL ? CVPixelBufferGetWidth(image) : 0;
+			size_t h = image != NULL ? CVPixelBufferGetHeight(image) : 0;
+			say("annibale: mediaserverd: a photograph (%zux%zu, block=%zu B) encoded in %.0f ms\n",
+			    w, h, blk_len,
+			    (double)(mach_absolute_time() - began) * timebase.numer / timebase.denom / 1e6);
 		}
 		began = 0;
 		return;
+	}
+	if (image == NULL || CVPixelBufferGetWidth(image) < 2000) {
+		return;                 /* not a photograph */
 	}
 	connection = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("connection"));
 	input = connection != nil ? ((id (*)(id, SEL))objc_msgSend)(connection, sel_registerName("input")) : nil;
@@ -359,10 +567,44 @@ time_photo_encoder(id output, CMSampleBufferRef sample_buffer)
  * A node's output given no sample buffer at all: drop NULL sample buffers before they reach downstream nodes.
  */
 static IMP original_emit_sample_buffer;
+static IMP original_emit_node_error;
+static IMP original_photo_encoder_render;
 static IMP original_ms_configure;
 static IMP original_ms_allocate_pools;
 static IMP original_ms_prepare;
 static IMP original_ms_start;
+
+/* The encoder input is downstream of every still-chain emit; a separate entry line shows whether
+ * the frame reached BWPhotoEncoderNode before the first node error. */
+static void
+photo_encoder_render(id self, SEL selector, CMSampleBufferRef sample_buffer, id input)
+{
+	static unsigned encinput_count;
+	CVImageBufferRef img = sample_buffer != NULL ? CMSampleBufferGetImageBuffer(sample_buffer) : NULL;
+	CMBlockBufferRef block = sample_buffer != NULL ? CMSampleBufferGetDataBuffer(sample_buffer) : NULL;
+	uint32_t fmt = img != NULL ? CVPixelBufferGetPixelFormatType(img) : 0;
+	char fmt_text[5] = "----";
+	unsigned surf = 0;
+
+	if (encinput_count < 32) {
+		encinput_count++;
+		if (img != NULL) {
+			IOSurfaceRef sf = CVPixelBufferGetIOSurface(img);
+			if (sf != NULL) {
+				surf = IOSurfaceGetID(sf);
+			}
+			fourcc_text(fmt, fmt_text);
+		}
+		say("annibale: media: encinput node=%p input=%p sbuf=%p img=%zux%zu@%p fmt=%s/%08x surf=%u blk=%zu seq=%u\n",
+		    self, input, sample_buffer,
+		    img != NULL ? CVPixelBufferGetWidth(img) : 0,
+		    img != NULL ? CVPixelBufferGetHeight(img) : 0, img,
+		    fmt_text, fmt, surf, block != NULL ? CMBlockBufferGetDataLength(block) : 0, encinput_count);
+	}
+	if (original_photo_encoder_render != NULL) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_photo_encoder_render)(self, selector, sample_buffer, input);
+	}
+}
 
 static int
 ms_configure(id self, SEL selector, id *error)
@@ -400,6 +642,7 @@ static void
 emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 {
 	static bool said;
+	static unsigned emit_trace_count;
 
 	if (sample_buffer == NULL) {
 		if (!said) {
@@ -408,8 +651,122 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 		}
 		return;
 	}
+	id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+	BOOL still = is_node(node, "BWStillImageCoordinatorNode") ||
+	    is_node(node, "BWPhotonicEngineNode") || is_node(node, "BWStillImageFilterNode") ||
+	    is_node(node, "BWStillImageTurnstileNode") || is_node(node, "BWStillImageScalerNode") ||
+	    is_node(node, "BWPhotoEncoderNode");
+	CVImageBufferRef img = CMSampleBufferGetImageBuffer(sample_buffer);
+	/* The still graph's own contract: a node emits a buffer whose contents are complete.
+	 * On our driver the engine's GPU write can still be in flight here (first shot dark),
+	 * so wait for that surface's pending write before the handoff. */
+	if (still && img != NULL) {
+		wait_pending_writes(CVPixelBufferGetIOSurface(img), "emit");
+	}
+	if (emit_trace_count < 32) {
+		if (still) {
+			emit_trace_count++;
+			CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sample_buffer);
+			/* Still-capture triage: every tap delivers an auxiliary (RedEyeAuxiliaryImage
+			 * in the metadata attachment) plus the photo; the first capture of each
+			 * session saves dark. The flag on each emit shows which frame went where. */
+			int redeye = -1;
+			CFDictionaryRef atts = img != NULL ?
+			    CVBufferCopyAttachments(img, kCVAttachmentMode_ShouldPropagate) : NULL;
+			if (atts != NULL) {
+				redeye = 0;
+				CFIndex count = CFDictionaryGetCount(atts);
+				const void **vals = count > 0 ? malloc((size_t)count * sizeof(void *)) : NULL;
+				if (vals != NULL) {
+					CFDictionaryGetKeysAndValues(atts, NULL, vals);
+					for (CFIndex i = 0; i < count; i++) {
+						if (vals[i] == NULL || CFGetTypeID(vals[i]) != CFDictionaryGetTypeID()) {
+							continue;
+						}
+						if (CFDictionaryGetValue((CFDictionaryRef)vals[i],
+						        CFSTR("RedEyeAuxiliaryImage")) != NULL) {
+							redeye = 1;
+							break;
+						}
+					}
+					free(vals);
+				}
+				CFRelease(atts);
+			}
+			/* CPU-readable probe of the image's centre: stills arrive as Y~10 (aux) or
+			 * Y~150 (photo). A dark emit here splits coordinator/engine/encoder. */
+			unsigned surf = 0;
+			IOSurfaceRef sf = img != NULL ? CVPixelBufferGetIOSurface(img) : NULL;
+			if (sf != NULL) {
+				surf = IOSurfaceGetID(sf);
+			}
+			unsigned lum = 0;
+			int lum_ok = -1;
+			if (img != NULL && CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+				size_t w = CVPixelBufferGetWidth(img), h = CVPixelBufferGetHeight(img);
+				size_t stride = CVPixelBufferGetBytesPerRow(img);
+				const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(img);
+				uint32_t fmt = CVPixelBufferGetPixelFormatType(img);
+				if (base != NULL && stride > 0) {
+					size_t y0 = h / 4, x0 = w / 4;
+					const uint8_t *px = base + y0 * stride + x0;
+					if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+					    fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+						for (unsigned i = 0; i < 64; i++)
+							lum += px[(i % 8) * 97 + (i / 8) * stride];
+						lum /= 64;
+						lum_ok = 1;
+					} else {  /* treat as 4 bytes per pixel (BGRA-ish) */
+						for (unsigned i = 0; i < 64; i++)
+							lum += px[((i % 8) * 97 + (i / 8) * stride) * 4 + 1];
+						lum /= 64;
+						lum_ok = 2;
+					}
+				}
+				CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+			}
+			say("annibale: media: emit %s img=%zux%zu@%p blk=%zu redeye=%d lum=%d:%u surf=%u seq=%u\n",
+			    object_getClassName(node),
+			    img != NULL ? CVPixelBufferGetWidth(img) : 0,
+			    img != NULL ? CVPixelBufferGetHeight(img) : 0, img,
+			    bb != NULL ? CMBlockBufferGetDataLength(bb) : 0,
+			    redeye, lum_ok, lum, surf, emit_trace_count);
+			emit_image_format(node, img, surf, emit_trace_count);
+		}
+	}
 	time_photo_encoder(self, sample_buffer);
 	((void (*)(id, SEL, CMSampleBufferRef))original_emit_sample_buffer)(self, selector, sample_buffer);
+}
+
+static void
+emit_node_error(id self, __unused SEL selector, id nodeError)
+{
+	id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+	id connection = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("connection"));
+	id input = connection != nil ? ((id (*)(id, SEL))objc_msgSend)(connection, sel_registerName("input")) : nil;
+	SEL output_sel = sel_registerName("output");
+	BOOL has_output = connection != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(connection,
+	    sel_registerName("respondsToSelector:"), output_sel);
+	id output_end = has_output ? ((id (*)(id, SEL))objc_msgSend)(connection, output_sel) : self;
+	id out_node = output_end != nil ? ((id (*)(id, SEL))objc_msgSend)(output_end, sel_registerName("node")) : node;
+	id in_node = input != nil ? ((id (*)(id, SEL))objc_msgSend)(input, sel_registerName("node")) : nil;
+	int code = 0;
+
+	if (out_node == nil) {
+		out_node = node;
+	}
+	if (nodeError != nil &&
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(nodeError, sel_registerName("respondsToSelector:"),
+	        sel_registerName("errorCode"))) {
+		code = ((int (*)(id, SEL))objc_msgSend)(nodeError, sel_registerName("errorCode"));
+	}
+	say("annibale: media: emitNodeError node=%s err=%p code=%d dir=%s@%p->%s@%p out=%p conn=%p in=%p\n",
+	    node != nil ? object_getClassName(node) : "nil", nodeError, code,
+	    out_node != nil ? object_getClassName(out_node) : "nil", out_node,
+	    in_node != nil ? object_getClassName(in_node) : "nil", in_node, self, connection, input);
+	if (original_emit_node_error != NULL) {
+		((void (*)(id, SEL, id))original_emit_node_error)(self, selector, nodeError);
+	}
 }
 
 /*
@@ -507,6 +864,9 @@ static struct replacement {
 	  (IMP)quality_prioritization, &original_quality_prioritization, true, false },
 	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1a1ec83b8UL, (IMP)gnr_render, NULL, true, false },
 	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
+	{ "BWNodeOutput", "emitNodeError:", 0UL, (IMP)emit_node_error, &original_emit_node_error, true, false },
+	{ "BWPhotoEncoderNode", "renderSampleBuffer:forInput:", 0UL, (IMP)photo_encoder_render,
+	  &original_photo_encoder_render, true, false },
 	{ "BWMultiStreamCameraSourceNode", "configure:", 0UL, (IMP)ms_configure, &original_ms_configure, true, false },
 	{ "BWMultiStreamCameraSourceNode", "allocateOrReuseBufferPoolsFromSourceNode:", 0UL, (IMP)ms_allocate_pools,
 	  &original_ms_allocate_pools, true, false },
@@ -617,6 +977,61 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 	}
 }
 
+/*
+ * CoreVideo registers Apple universal/HTPC compressed pixel formats only when the
+ * hardware DeviceTree advertises buffer-compression, whereas CMCapture hardcodes
+ * FigCapturePlatformSupports*Compression() to 1 for the V57 platform ID. When
+ * CoreVideo has no compressed pixel format descriptions, align CMCapture's
+ * platform capability flags to 0 so BWPixelBufferPool negotiates uncompressed
+ * formats instead of failing with kCVReturnInvalidPixelFormat (-6680).
+ */
+static int
+clear_cmcapture_compression_flag(const char *sym)
+{
+	typedef uint8_t (*cap_fn_t)(void);
+	void *raw = dlsym(RTLD_DEFAULT, sym);
+	if (raw == NULL) {
+		return -1;
+	}
+	cap_fn_t fn = (cap_fn_t)raw;
+	if (fn() == 0) {
+		return 0;
+	}
+	uintptr_t pc = STRIP_FN(raw) + 0x10u;
+	const uint32_t *insns = (const uint32_t *)pc;
+	uint32_t i_adrp = insns[0];
+	uint32_t i_ldrb = insns[1];
+	uint32_t i_ret = insns[2];
+	if ((i_adrp & 0x9f00001fu) != 0x90000008u ||
+	    (i_ldrb & 0xffc003ffu) != 0x39400100u ||
+	    i_ret != 0xd65f03c0u) {
+		return -2;
+	}
+	int64_t imm21 = (int64_t)(((i_adrp >> 5) & 0x7ffffu) << 2 | ((i_adrp >> 29) & 0x3u));
+	imm21 = (imm21 << 43) >> 43;
+	uint32_t imm12 = (i_ldrb >> 10) & 0xfffu;
+	uintptr_t addr = (pc & ~(uintptr_t)0xfffu) + (uintptr_t)((uint64_t)imm21 << 12) + imm12;
+	*(volatile uint8_t *)addr = 0;
+	return fn() == 0 ? 1 : -3;
+}
+
+static void
+align_cmcapture_compression_caps(void)
+{
+	CFDictionaryRef d10 = CVPixelFormatDescriptionCreateWithPixelFormatType(
+	    kCFAllocatorDefault, 0x26786632u /* '&xf2' */);
+	if (d10 != NULL) {
+		CFRelease(d10);
+		return;
+	}
+	int r_univ = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalCompression");
+	int r_lossy = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalLossyCompression");
+	int r_h16 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC16x8Compression");
+	int r_h32 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC32x4Compression");
+	say("annibale: media: aligned CMCapture compression caps (univ=%d lossy=%d htpc16=%d htpc32=%d)\n",
+	    r_univ, r_lossy, r_h16, r_h32);
+}
+
 __attribute__((constructor))
 static void
 annibale_media_init(void)
@@ -624,7 +1039,17 @@ annibale_media_init(void)
 	const char *name = getprogname();
 	size_t length = 0;
 
-	if (name == NULL || (strcmp(name, "mediaserverd") != 0 && strcmp(name, "cameracaptured") != 0)) {
+	if (name == NULL || (strcmp(name, "mediaserverd") != 0 &&
+	    strcmp(name, "cameracaptured") != 0 &&
+	    strcmp(name, "deferredmediad") != 0)) {
+		return;
+	}
+	if (strcmp(name, "deferredmediad") == 0) {
+		register_hevc_encoder();
+		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+		align_cmcapture_compression_caps();
+		sysctlbyname("kern.annibale.say", NULL, NULL,
+		    "media: loaded in deferredmediad\n", sizeof("media: loaded in deferredmediad\n"));
 		return;
 	}
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
@@ -656,10 +1081,16 @@ annibale_media_init(void)
 		    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
 		CFPreferencesSynchronize(CFSTR("com.apple.cameracapture.volatile"),
 		    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-		CFPreferencesSetAppValue(CFSTR("fig_notes"), CFSTR("stderr"), CFSTR("com.apple.coremedia"));
-		*(int *)(0x1ecd7b640UL + slide) = 2;
+		const char *fn = getenv("ANNIBALE_FIG_NOTES");
+		bool want_notes = (fn != NULL && fn[0] != '\0' && strcmp(fn, "0") != 0) ||
+		    access("/private/var/tmp/fig_notes", F_OK) == 0;
+		CFPreferencesSetAppValue(CFSTR("fig_notes"), want_notes ? CFSTR("stderr") : NULL,
+		    CFSTR("com.apple.coremedia"));
+		CFPreferencesAppSynchronize(CFSTR("com.apple.coremedia"));
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+		align_cmcapture_compression_caps();
 	}
+	front_cam_rotation_watch_start();
 	{
 		Dl_info info;
 		char uuid_str[40] = "none", line[160];

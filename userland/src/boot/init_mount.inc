@@ -185,20 +185,124 @@ read_whole(const char *path, char *buf, size_t size)
 	return (ssize_t)got;
 }
 
+/*
+ * darwin_var holds an APFS container (block 0: "NXSB" at byte 32), as tools/apfs/annfs-to-apfs.py
+ * leaves it.  Returns 1 when darwin_var is an APFS container, 0 on memory-only runs without a
+ * darwin_var partition or flash root, and -1 when a persistent data volume is expected but block 0
+ * is not an APFS container.
+ */
+static int
+var_is_apfs(void)
+{
+	static unsigned char blk[4096];
+	unsigned long long var_bytes = 0;
+	size_t len = sizeof(var_bytes);
+	int fd, is = 0;
+
+	if (sysctlbyname("kern.annibale.darwin_var_bytes", &var_bytes, &len, NULL, 0) != 0 || var_bytes == 0) {
+		return boot_arg("root_apfs") != NULL ? -1 : 0;
+	}
+	fd = open("/dev/rdisk1s2", O_RDONLY, 0);
+	if (fd >= 0) {
+		is = pread(fd, blk, sizeof(blk), 0) == (ssize_t)sizeof(blk) && memcmp(blk + 32, "NXSB", 4) == 0;
+		close(fd);
+	}
+	return is ? 1 : -1;
+}
+
+/*
+ * Before the cryptexes were grafted, lsd dropped the OS cryptex's WebKit extensions from its
+ * database at the boot after the one that built it ("Marking container at
+ * /private/preboot/Cryptexes/OS/ for removal"), and nothing registers them again in a database it
+ * keeps: Safari then starts no WebKit process.  On the first boot with the OS cryptex grafted the
+ * database is removed once, and lsd builds a new one when it starts, as after an iOS update.
+ */
+static int os_cryptex_grafted;          /* this boot: set by mount_cryptex */
+
+static void
+launchservices_rebuild_once(void)
+{
+	static const char marker[] = "/private/var/db/.annibale-cryptex-grafted";
+	static const char daemons[] = "/private/var/mobile/Containers/Data/InternalDaemon/";
+	static char outer[4096], inner[4096];
+	char caches[160], file[320];
+	off_t at_outer = 0;
+	ssize_t n, m;
+	struct stat st;
+	int fd, removed = 0;
+
+	if (!os_cryptex_grafted || lstat(marker, &st) == 0) {
+		return;
+	}
+	fd = open(daemons, O_RDONLY | O_DIRECTORY, 0);
+	while (fd >= 0 && (n = getdirentries(fd, outer, sizeof(outer), &at_outer)) > 0) {
+		for (ssize_t i = 0; i < n; i += ((struct dirent *)(outer + i))->d_reclen) {
+			const char *container = ((struct dirent *)(outer + i))->d_name;
+			off_t at_inner = 0;
+			int cfd;
+
+			if (container[0] == '.' ||
+			    strlen(daemons) + strlen(container) + sizeof("/Library/Caches/") > sizeof(caches)) {
+				continue;
+			}
+			strcpy(caches, join(daemons, container, "/Library/Caches/"));
+			cfd = open(caches, O_RDONLY | O_DIRECTORY, 0);
+			while (cfd >= 0 && (m = getdirentries(cfd, inner, sizeof(inner), &at_inner)) > 0) {
+				for (ssize_t k = 0; k < m; k += ((struct dirent *)(inner + k))->d_reclen) {
+					const char *name = ((struct dirent *)(inner + k))->d_name;
+					size_t len = strlen(name);
+					const char *store = strncmp(name, "SystemDataOnly-", 15) == 0 ? name + 15 : name;
+
+					if (strncmp(store, "com.apple.LaunchServices-", 25) != 0 || len < 8 ||
+					    strcmp(name + len - 8, ".csstore") != 0 || strlen(caches) + len >= sizeof(file)) {
+						continue;
+					}
+					strcpy(file, join(caches, name, ""));
+					removed += unlink(file) == 0;
+				}
+			}
+			if (cfd >= 0) {
+				close(cfd);
+			}
+		}
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	fd = open(marker, O_WRONLY | O_CREAT, 0644);
+	if (fd >= 0) {
+		close(fd);
+	}
+	printf("  first boot with the OS cryptex grafted: %d LaunchServices database files removed for lsd to rebuild\n", removed);
+}
+
 static int
 mount_writable(void)
 {
 	static char skeleton[16384];
 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
-	int ok, fd, made = 0, files = 0;
+	int ok = 0, kind, fd, made = 0, files = 0;
 	const char *jb;
 	struct stat st;
 
 	printf("\n-- writable filesystem --\n");
-	ok = mount("ramfs", "/private/var", 0, NULL) == 0;
-	if (!ok) {
-		printf("  mount: %s\n", strerror(errno));
+	kind = var_is_apfs();
+	if (kind > 0) {
+		ok = mount("apfs", "/private/var", 0, (void *)"/dev/disk1s2") == 0;
+		if (ok) {
+			printf("  mounted the APFS data volume on /private/var (/dev/disk1s2)\n");
+		} else {
+			printf("  mount of the APFS data volume (/dev/disk1s2): %s\n", strerror(errno));
+		}
+	} else if (kind == 0) {
+		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
+		if (!ok) {
+			printf("  mount: %s\n", strerror(errno));
+		}
+	} else {
+		printf("  darwin_var is not formatted as APFS; run python3 hackios-xnu-userland/tools/apfs/annfs-to-apfs.py to migrate (or --format for an empty volume)\n");
+		ok = 0;
 	}
 	check(ok, "mount the persistent data volume on /private/var");
 	if (!ok) {
@@ -256,6 +360,10 @@ mount_writable(void)
 	}
 	printf("  %d directories, %d files\n", made, files);
 	check(ok && made > 50, "create the directories of the data volume");
+	/* Clear cached camera source backings so mounted V57 changes take effect on every boot. */
+	(void)unlink("/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist");
+	(void)unlink("/private/var/root/Library/Preferences/com.apple.cameracapture.volatile.plist");
+	launchservices_rebuild_once();
 
 	/*
 	 * and the package manager's prefix, when the image was built with one (tools/mk-jb.sh): /jb of
@@ -344,21 +452,39 @@ mount_writable(void)
 }
 
 /*
- * Finalize the persistent /private/var data volume mounted from darwin_var (ANNFS001): ensure
- * essential directories exist, propagate global preferences, and sync the volume metadata.
+ * The panic log of the run before: the kernel keeps it in darwin_nvram until it is
+ * copied here (kern.annibale.panic_log).
+ */
+static void
+keep_panic_log(void)
+{
+	static char buf[256 * 1024];    /* loader_return.c writes at most this much (LOADER_PANIC_BUF_SIZE) */
+	size_t len = sizeof(buf);
+	int kept = 1, fd;
+
+	if (sysctlbyname("kern.annibale.panic_log", buf, &len, NULL, 0) != 0 || len == 0) {
+		return;
+	}
+	fd = open("/private/var/db/panic.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	if (write(fd, buf, len) == (ssize_t)len && fsync(fd) == 0 &&
+	    sysctlbyname("kern.annibale.panic_log", NULL, NULL, &kept, sizeof(kept)) == 0) {
+		printf("  the panic log of the run before is in /private/var/db/panic.log (%zu bytes)\n", len);
+	}
+	close(fd);
+}
+
+/*
+ * Finalize the persistent /private/var data volume:
+ * ensure essential directories exist, propagate global preferences, and sync the volume.
  */
 static void
 restore_var(void)
 {
-	int disk_loaded = 0, vfd;
-	size_t len = sizeof(disk_loaded);
+	int vfd;
 
-	if (sysctlbyname("kern.annibale.var_disk_loaded", &disk_loaded, &len, NULL, 0) == 0 && disk_loaded != 0) {
-		printf("\n-- the data volume of the last boot --\n");
-		printf("  /private/var loaded directly from persistent disk (ANNFS001)\n");
-	}
-
-	/* Ensure essential directories exist even when loaded directly from persistent disk */
 	mkdir("/private/var/mobile/Library/SyncedPreferences", 0755);
 	chown("/private/var/mobile/Library/SyncedPreferences", 501, 501);
 	mkdir("/private/var/mobile/Library/Weather", 0755);
@@ -373,6 +499,7 @@ restore_var(void)
 	mkdir("/private/var/root", 0750);
 	mkdir("/private/var/root/Library", 0750);
 	mkdir("/private/var/root/Library/Preferences", 0750);
+	keep_panic_log();
 	{
 		struct stat gp_st;
 		if (stat("/private/var/mobile/Library/Preferences/.GlobalPreferences.plist", &gp_st) == 0 && gp_st.st_size > 0) {
@@ -383,12 +510,208 @@ restore_var(void)
 		}
 	}
 
-	int seed_done = 1;
-	(void)sysctlbyname("kern.annibale.var_seed_done", NULL, NULL, &seed_done, sizeof(seed_done));
-
 	vfd = open("/private/var", O_RDONLY | O_DIRECTORY, 0);
 	if (vfd >= 0) {
 		(void)fsync(vfd);
 		close(vfd);
 	}
+}
+
+/*
+ * The cryptexes go into the Preboot volume the way iOS grafts them (graftdmg): their files
+ * become Preboot's, inode numbers and all, which LaunchServices needs to keep the WebKit
+ * extensions in the OS cryptex registered (bsd/miscfs/apfs/apfs_graft.inc).  The request names
+ * the volume the way mount(2)'s data does.  A kernel without grafts answers ENOTTY, and the
+ * cryptex is then mounted on the directory instead.
+ */
+struct apfs_graft_req {
+	char spec[128];
+};
+#define APFS_IOC_GRAFT 0x80804AFAUL     /* _IOW('J', 250, struct apfs_graft_req) */
+#ifndef ENOTTY
+#define ENOTTY 25
+#endif
+
+static int
+attach_cryptex(const char *at, const char *spec, const char **how)
+{
+	struct apfs_graft_req req;
+
+	memset(&req, 0, sizeof(req));
+	strcpy(req.spec, spec);
+	*how = "grafted";
+	if (fsctl(at, APFS_IOC_GRAFT, &req, 0) == 0) {
+		return 0;
+	}
+	if (errno != ENOTTY) {
+		return -1;
+	}
+	*how = "mounted";
+	return mount("apfs", at, MNT_RDONLY, (void *)spec);
+}
+
+/*
+ * A cryptex onto /private/preboot/Cryptexes/NAME: container C (",c=N") of md0, or, when md0 has
+ * no such container (EINVAL: the RAM part of the boot is the boot volume alone), the same
+ * container of the device the iOS volume came from.  Neither: said, and a check fails.
+ */
+static void
+mount_cryptex(const char *name, const char *container, const char *flashdev)
+{
+	char at[64], spec[128], what[200];
+	const char *how = "";
+	struct stat st;
+	int err;
+
+	strcpy(at, join("/private/preboot/Cryptexes/", name, ""));
+	strcpy(spec, join("/dev/md0", container, ""));
+	if (attach_cryptex(at, spec, &how) != 0) {
+		err = errno;
+		if (err != EINVAL) {
+			printf("  the %s cryptex from %s: %s\n", name, spec, strerror(err));
+		}
+		strcpy(spec, join(flashdev, container, ""));
+		if (attach_cryptex(at, spec, &how) != 0) {
+			if (lstat(join("/System/Cryptexes/", name, ""), &st) == 0 &&
+			    (st.st_mode & S_IFMT) == S_IFDIR) {
+				strcpy(what, join("the ", name, " cryptex is in /System/Cryptexes"));
+				check(1, what);
+				return;
+			}
+			printf("  the %s cryptex from %s: %s\n", name, spec, strerror(errno));
+			strcpy(what, join("the ", name, " cryptex: in neither md0 nor the flash"));
+			check(0, what);
+			return;
+		}
+	}
+	os_cryptex_grafted |= strcmp(name, "OS") == 0 && strcmp(how, "grafted") == 0;
+	strcpy(what, join("the ", name, " cryptex ("));
+	strcpy(what, join(what, spec, ") "));
+	strcpy(what, join(what, how, " on "));
+	strcpy(what, join(what, at, ""));
+	check(1, what);
+}
+
+static int
+flash_root(const char *dev)
+{
+	static char buf[8192];
+	char devpath[96], name[256], from[800], to[400];
+	struct stat fw_st;
+	off_t pos = 0;
+	ssize_t n;
+	int fd, ok, apps = 0, bound = 0, before = failures;
+
+	printf("\n-- the iOS root volume on /dev/%s as the root --\n", dev);
+	strcpy(devpath, join("/dev/", dev, ""));
+	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
+	if (!ok) {
+		printf("  mount %s: %s\n", devpath, strerror(errno));
+	}
+	check(ok, "mount the iOS volume read only");
+	if (!ok) {
+		return 0;
+	}
+	check(mount_dir("/flash/annibale"), "prepare /annibale");
+	check(mount_dir("/flash/private/preboot"), "prepare /private/preboot");
+	static const struct { const char *from, *to; } mounts[] = {
+		{ "/LaunchDaemons", "/flash/System/Library/LaunchDaemons" },
+		{ "/empty", "/flash/System/Library/NanoLaunchDaemons" },
+		{ "/empty", "/flash/System/Library/LaunchAngels" },
+		{ "/xpc", "/flash/System/Library/xpc" },
+	};
+	for (unsigned i = 0; i < sizeof(mounts) / sizeof(mounts[0]); i++) {
+		check(mount_dir(mounts[i].to) && bind_dir(in_image(mounts[i].from), mounts[i].to), mounts[i].to);
+	}
+	static const struct { const char *from, *to, *what; } bundles[] = {
+		{ "/lib/AnnibaleAudio.driver", "/flash/System/Library/Audio/Plug-Ins/HAL/AnnibaleAudio.driver",
+		  "our audio HAL bundle in /System/Library/Audio/Plug-Ins/HAL" },
+		{ "/lib/AnnibaleMetal.bundle", "/flash/System/Library/Extensions/AnnibaleMetal.bundle",
+		  "our Metal driver bundle in /System/Library/Extensions" },
+	};
+	for (unsigned i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
+		if (stat(in_image(bundles[i].from), &fw_st) == 0) {
+			check(mount_dir(bundles[i].to) && bind_dir(in_image(bundles[i].from), bundles[i].to),
+			    bundles[i].what);
+		}
+	}
+	if (stat("/fw", &fw_st) == 0 && lstat("/flash/fw", &fw_st) != 0) {
+		/* the audio DSP's firmware and the speakers' configuration, from the RAM image as in a RAM boot */
+		check(synthetic_dir("/flash/fw") && bind_dir("/fw", "/flash/fw"), "the firmware on /fw (adsp=1, sound=N)");
+	}
+	if (stat("/jb-bin", &fw_st) == 0) {
+		/*
+		 * The package manager's prefix is in the boot volume (/jb), and Sileo runs mv, cp, rm, mkdir
+		 * and chmod from /bin, where iOS has df and ps alone (userland/build.sh, SILEO_BIN): the boot
+		 * volume's jb-bin -- those five, links into the prefix -- over the volume's /bin as a union
+		 * mount, through which what it does not have is found in the /bin below.
+		 */
+		ok = mount("bindfs", "/flash/bin", MNT_RDONLY | MNT_UNION, (void *)"/jb-bin") == 0;
+		if (!ok) {
+			printf("  bindfs /jb-bin on /flash/bin, union: %s\n", strerror(errno));
+		}
+		check(ok, "Sileo's programs in /bin, over the volume's own");
+	}
+
+	fd = open("/flash/private/var/staged_system_apps", O_RDONLY | O_DIRECTORY, 0);
+	while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
+		for (char *p = buf; p < buf + n;) {
+			struct dirent *de = (struct dirent *)(void *)p;
+			size_t len = de->d_namlen;
+
+			if (de->d_reclen == 0) {
+				break;
+			}
+			p += de->d_reclen;
+			if (len < 5 || len >= sizeof(name) || strncmp(de->d_name + len - 4, ".app", 4) != 0) {
+				continue;
+			}
+			memcpy(name, de->d_name, len);
+			name[len] = 0;
+			apps++;
+			/* another name for it in /Applications, on the same volume: no mount point to skip */
+			strcpy(to, join("/flash/Applications/", name, "="));
+			strcpy(from, join(to, "/flash/private/var/staged_system_apps/", name));
+			if (synthetic_dir(from)) {
+				bound++;
+			}
+		}
+	}
+	if (fd >= 0) {
+		close(fd);
+		printf("  %d applications waiting to be installed, %d of them in /Applications\n", apps, bound);
+		check(apps > 0 && bound == apps, "the first boot's applications in /Applications");
+	} else {
+		check(stat("/flash/Applications/Preferences.app", &fw_st) == 0,
+		    "the system applications in /Applications");
+	}
+
+	if (failures != before) {
+		return 0;
+	}
+	ok = sysctlbyname("kern.annibale_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
+	if (!ok) {
+		printf("  switching the root: %s\n", strerror(errno));
+	}
+	check(ok, "the iOS volume is the root, the RAM part of the boot on /private/preboot");
+	if (!ok) {
+		return 0;
+	}
+	chdir("/");
+	/*
+	 * The cryptexes, where iOS grafts them: the boot volume's empty Cryptexes/OS and Cryptexes/App,
+	 * now /private/preboot/Cryptexes/OS and App, where the iOS volume's /System/Cryptexes/OS and App
+	 * point (and the kernel takes a shared cache from the first, bsd/vm/vm_unix.c).  Each from md0 when
+	 * the RAM part of the boot has it (flashboot.apfs: the second and third containers), else from
+	 * the flash -- darwin, where Apple's images lie as they are after the iOS volume (containers 1 and 2
+	 * of the root's own device).
+	 */
+	mount_cryptex("OS", ",c=1", devpath);
+	mount_cryptex("App", ",c=2", devpath);
+	check(bind_dir("/private/preboot/annibale", "/annibale"), "this image back on /annibale");
+	if (failures != before) {
+		return 0;
+	}
+	flash_root_mode = 1;
+	return 1;
 }

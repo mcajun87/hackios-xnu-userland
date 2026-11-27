@@ -15,9 +15,11 @@
 #include "annibale_camera.h"
 
 struct isp_stats {
-	double          mean[3];        /* R, G, B above black, in 10-bit steps */
-	double          bright;         /* the level of green that 1 % of the cells are above */
-	uint32_t        hist[64];       /* green above black, 16 steps a bin */
+	double          mean[3];        /* input R, G, B above black before lens shading and white balance, in 10-bit steps */
+	/* lens-shaded, as the picture will have it: */
+	double          key;            /* green's log average, a cell near black counted as near black (24) */
+	double          bright;         /* the level that 1 % of the cells' brightest colour (white balanced) is above */
+	uint32_t        hist[64];       /* of the brightest colours, 16 steps a bin */
 	uint32_t        cells;
 	/*
 	 * Red over green and blue over green, lens-shaded, each cell's counted once however bright it is:
@@ -71,11 +73,15 @@ struct isp_tuning {
 struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
+	float           bias;           /* AE's target times this: the exposure bias asked for (2^EV) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
-	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
+	bool            turned;         /* the picture turned half round: the test rigging's fallback (camera_device_orient.inc); normally
+	                                 * false -- the frames go out in the sensor's own orientation, righting them is the
+	                                 * capture pipeline's */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
-	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
+	float           drc;            /* the tone curve's gain at black (isp_ae(): 1 to 2) */
+	uint8_t         gamma[4096];    /* linear 0..4092 to 8 bits: the tone curve, then sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	uint32_t        ae_wait;        /* frames left to wait for the sensor to apply asked_lines/asked_gain */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
@@ -83,6 +89,8 @@ struct isp {
 };
 
 void isp_init(struct isp *isp);
+/* Releases the processor's tuning allocation. */
+void isp_destroy(struct isp *isp);
 /*
  * How sharp the picture is in a part of the frame (fractions of it, x0 < x1, y0 < y1): the squares of
  * green's steps between neighbouring blocks of 4x4 cells, over green's level squared -- higher is sharper,
@@ -91,7 +99,15 @@ void isp_init(struct isp *isp);
 float isp_sharpness(const struct annibale_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
 /* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
 void isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
-/* the exposure for the frames to come: true, and the command filled in, when it should change */
+#define ISP_AE_READBACK_FRAMES 4u
+
+static inline bool
+isp_ae_pending(const struct isp *isp, const struct annibale_camera_frame *f)
+{
+	return isp->ae_wait > 0 && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain);
+}
+
+/* Exposure adjustment requires known timing/gain and valid frame limits; true fills the next command. */
 bool isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_stats *s, struct annibale_camera_command *c);
 /*
  * The white balance: grey world -- of the nearly grey, when enough is -- kept to the line of the

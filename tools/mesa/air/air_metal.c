@@ -39,6 +39,7 @@
 #include "air_metal.h"
 #include "air_clear_plan.h"
 #include "air_metal_yuv.h"
+#include "air_metal_rgb2p.h"
 
 /* One pipe_context serves the whole process, and a Gallium context is not thread safe. Every entry
  * point that can reach it takes this lock for the length of the call: CoreAnimation calls in from
@@ -90,11 +91,14 @@ rwa_unlock_scope(int *unused)
 #include "util/u_math.h" /* CLAMP(), for the scissor rectangle */
 #include "util/u_gen_mipmap.h" /* util_gen_mipmap(), for -generateMipmapsForTexture: */
 
-/* Two seconds, the same wait air_run uses, and for the same reason: a dispatch nobody
- * waited for is not a result, and on this GPU one timeout wedges the core for the rest
- * of the boot, so every later dispatch would be vacuous too (docs/air.md section 5).
+/* Whether the GPU is hung is the kernel's to say, as Metal leaves it to the GPU driver: a hang
+ * the GMU reports ends the wait at once, and a completed timestamp that has not moved for 30 s
+ * is reported as no answer (AnnibaleGPU gpuWait, kernel db010097). Work that runs long is not
+ * hung: the camera's noise reduction and fusion is one submission of 0.4 to 5.8 s at the GPU's
+ * low clocks, and a two-second wait here failed its command buffer and left the photograph
+ * black. This only bounds a wait the kernel never answers.
  */
-#define RWA_FENCE_TIMEOUT_NS 2000000000ull
+#define RWA_FENCE_TIMEOUT_NS 60000000000ull
 
 /* How many texture slots a dispatch fills, and the bound is not Gallium's 32: sixteen
  * is where air_run stops, by name, and that refusal is what keeps freedreno's own
@@ -109,6 +113,7 @@ rwa_unlock_scope(int *unused)
  * (image_level_slot in air_texture.inc), up to ir3's 32 bindless images. */
 #define RWA_MAX_IMAGES 32
 
+#include "air_metal_rgb2p_private.h"
 #include "air_metal_resource_private.h"
 #include "air_metal_state.inc"
 
@@ -138,6 +143,7 @@ struct rwa_sampler {
    struct rwa_device *device;
    void *cso;           /* no comparison: what a plain sample() wants */
    void *cso_compare;   /* the same state with the comparison switched on */
+   bool cubic;
 };
 
 /* What a kernel does with texture slot n, from both of the frontend's answers.
@@ -158,6 +164,7 @@ struct rwa_slot {
    bool type_known;              /* ... and whether that type means anything: see below */
    enum glsl_sampler_dim dim;
    bool is_array;
+   unsigned sampler_mask;
 
    /* The element type Apple's own metadata declares, out of air.arg_type_name, and the
     * word it wrote it in. This is what a binding is checked against where it exists,
@@ -193,11 +200,28 @@ struct rwa_compute {
     */
    bool compare_sampler[RWA_MAX_TEXTURES];
 
-   /* Hardware reuses one variable-workgroup state. Software recompiles its one
-    * fixed-block state when cso_block changes. */
+   /* Hardware reuses one variable-workgroup state, unless a dispatch's threadgroup is
+    * larger than that state's registers let in (variable_max): then one compiled for that
+    * threadgroup, which ir3 keeps to the registers that let it in (rebase-26 0022).
+    * Software recompiles its one fixed-block state when cso_block changes. */
    void *cso;
+   bool cso_fixed;
+   unsigned variable_max;
    unsigned cso_block[3];
+   unsigned cso_ib_dim[2];
    struct rwa_yuv_key yuv;
+   /* the states of the parts of split grids (rwa_dispatch_split), the last few kept */
+   struct {
+      void *cso;
+      struct rwa_grid_split split;
+      unsigned block[3];
+      unsigned ib_dim[2];
+      struct rwa_yuv_key yuv;
+   } split_states[8];
+   unsigned split_next;
+   void *bitcode_copy;
+   size_t bitcode_size;
+   char *entry_copy;
 };
 
 /* The argument-buffer recorder, whose own block is further down beside the encode calls
@@ -887,9 +911,13 @@ rwa_device_close(struct rwa_device *device)
    if (!device)
       return;
    state_release(device);
+   rgb2p_device_close(device);
    rwa_vertex_cso_cache_destroy(device);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
+   pipe_resource_reference(&device->null_ssbo, NULL);
+   pipe_resource_reference(&device->null_ubo, NULL);
+   pipe_resource_reference(&device->quad_vbuf, NULL);
    /* Before the pipe goes: a fence outlives the context that made it, and one nobody
     * waited for is still the screen's to release. */
    if (device->pending)
@@ -1115,574 +1143,7 @@ texture_type_name(unsigned type)
  */
 #include "air_metal_formats.inc"
 
-static enum pipe_format
-texture_format(const struct rwa_texture *t)
-{
-   return t->view_format != PIPE_FORMAT_NONE ? t->view_format : t->res->format;
-}
-
-/* Level L of the texture is level first_level + L of its resource. */
-static unsigned
-texture_levels(const struct rwa_texture *t)
-{
-   return t->num_levels ? t->num_levels : t->res->last_level + 1;
-}
-
-/* A caller's level of the texture as a level of its resource, refused past the texture's
- * last level. */
-static bool
-resource_level(const struct rwa_texture *t, unsigned *level, char *why, size_t why_size)
-{
-   if (t->chroma) {
-      say(why, why_size, "combined NV12 byte access is unsupported; use individual planes");
-      return false;
-   }
-   if (*level >= texture_levels(t)) {
-      say(why, why_size, "level %u of a %s with %u", *level, t->format_name, texture_levels(t));
-      return false;
-   }
-   *level += t->first_level;
-   return true;
-}
-
-/* What a format this library declines is, so the refusal can say it instead of
- * printing a number. The ranges are Metal's own enumeration, grouped the way Metal
- * groups them, and each carries the reason it is not in the table above -- the reason
- * differs per family, and "unsupported" would hide which of them it is.
- */
-static const char *
-pixel_format_refusal(unsigned f)
-{
-   if (f == 0)
-      return "MTLPixelFormatInvalid, which is what a descriptor nobody filled in holds";
-   if (f >= 40 && f <= 43)
-      return "one of Metal's 16-bit packed colour formats (B5G6R5, A1BGR5, ABGR4, BGR5A1), "
-             "which this library serves by default and RWA_PACKED16=0 has taken out of the "
-             "picture. Declining them costs the home screen its icons, so this is a "
-             "measurement switch and not a setting";
-   if (f == 44)
-      return "MTLPixelFormatBGRA4Unorm, which Metal.framework's own enumeration carries at "
-             "44 and this device's MTLPixelFormat.h does not declare at all: a format no "
-             "public header names is one whose layout nothing here can read";
-   if (f >= 160 && f <= 167)
-      return "one of the PVRTC compressed formats, whose texels come in blocks this library "
-             "cannot make";
-   if (f >= 170 && f <= 183)
-      return "one of the EAC or ETC2 compressed formats, whose texels come in blocks this "
-             "library cannot make";
-   if (f >= 222 && f <= 236)
-      return "one of the ASTC HDR formats; this library serves the LDR and sRGB ASTC formats only";
-   if (f == 240 || f == 241)
-      return "one of Metal's packed 4:2:2 video formats (GBGR422, BGRG422), where one block "
-             "holds two texels and a region in texels is not a region in bytes";
-   /* The four depth and stencil formats iOS has are in the table above; these are the
-    * rest of Metal's enumeration between them, and each is declined for its own reason
-    * rather than for being a depth format.
-    */
-   if (f == 255)
-      return "MTLPixelFormatDepth24Unorm_Stencil8, which Metal's own header marks "
-             "API_UNAVAILABLE(ios) -- this device answers NO to "
-             "-isDepth24Stencil8PixelFormatSupported, and a format the device says it "
-             "does not have must not be allocatable through it";
-   if (f == 261 || f == 262)
-      return "one of the X*_Stencil8 formats, which is not a texture but a view of the "
-             "stencil aspect of one made as Depth32Float_Stencil8: it comes from "
-             "-newTextureViewWithPixelFormat:, which this library does not do, and "
-             "rwa_depth_read asks for an aspect of the texture itself instead";
-   if (f >= 250 && f <= 262)
-      return "a depth or stencil format of Metal's enumeration that this library has no "
-             "Gallium equivalent for by name";
-   if (f >= 552 && f <= 555)
-      return "one of Apple's extended-range XR formats, which has no Gallium equivalent at "
-             "all";
-   return "not a value of MTLPixelFormat this library knows: either a format newer than the "
-          "iOS 16.5 SDK's or none at all";
-}
-
-/* Where an imported texture's memory comes from: an IOSurface by its ID, or (kms_handle) a buffer
- * object of this device, at an offset and row length. NULL below means "allocate". */
-struct rwa_surface_import {
-   int id;
-   unsigned offset, row_bytes, kms_handle;
-};
-
-static struct rwa_texture *
-texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
-                 const struct rwa_surface_import *import, char *why, size_t why_size)
-{
-   if (!shape) {
-      say(why, why_size, "a texture with no descriptor");
-      return NULL;
-   }
-
-   const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
-   if (!fmt) {
-      say(why, why_size, "pixel format %u is %s", shape->pixel_format,
-          pixel_format_refusal(shape->pixel_format));
-      return NULL;
-   }
-
-   /* Metal's descriptor defaults these to 1 and never to 0, so a zero is a caller's
-    * struct that was filled in only as far as it cared about. Taken as one rather than
-    * refused: a texture with no texels at all is still refused below, on the width,
-    * which is the field no descriptor leaves out.
-    */
-   unsigned width = shape->width;
-   unsigned height = shape->height ? shape->height : 1;
-   unsigned depth = shape->depth ? shape->depth : 1;
-   unsigned layers = shape->array_length ? shape->array_length : 1;
-   unsigned mips = shape->mip_levels ? shape->mip_levels : 1;
-   unsigned samples = shape->sample_count ? shape->sample_count : 1;
-
-   const char *type_name = texture_type_name(shape->type);
-   if (!type_name) {
-      say(why, why_size, "texture type %u is not one of MTLTextureType's ten", shape->type);
-      return NULL;
-   }
-   /* Multisample is a property of the TYPE in Metal and of the sample count in Gallium,
-    * and the two have to be made to agree in both directions (below, and in
-    * attachment_shape_fits for a pass). This is the Metal side of that.
-    */
-   bool multisample = shape->type == RWA_TYPE_2D_MULTISAMPLE ||
-                      shape->type == RWA_TYPE_2D_MULTISAMPLE_ARRAY;
-
-   /*
-    * What an imported surface can be, and every one of these is a refusal rather than a
-    * silent adjustment. The surface is row-major memory somebody else laid out, and all
-    * freedreno is told about that layout is one pitch (fd_resource_from_handle sets
-    * layout.pitch0 = handle->stride and slice 0's offset, and nothing else). So a mip
-    * chain, an array, a cube or a second sample would need this side and the allocator to
-    * have agreed on where the extra levels live -- and no such agreement exists. A
-    * drawable is none of those things: -[CAMetalLayer nextDrawable] asks for a plain 2D
-    * texture, mipmapped: NO, one slice (docs/metal.md 10.46).
-    */
-   if (import) {
-      if (shape->type != RWA_TYPE_2D) {
-         say(why, why_size, "a %s over an IOSurface: an imported surface is row-major "
-                            "memory with one pitch, and only a MTLTextureType2D can be laid "
-                            "over it without an agreement about where further levels live",
-             type_name);
-         return NULL;
-      }
-      if (mips != 1) {
-         say(why, why_size, "%u mip levels over an IOSurface: the import is told one pitch "
-                            "and nothing about smaller levels, so there is nowhere for them "
-                            "to be", mips);
-         return NULL;
-      }
-      if (layers != 1 || depth != 1) {
-         say(why, why_size, "%u slices and a depth of %u over an IOSurface: the import is "
-                            "one plane of one image", layers, depth);
-         return NULL;
-      }
-      if (import->row_bytes == 0) {
-         say(why, why_size, "an IOSurface with no bytes a row: the import takes the pitch "
-                            "from the caller and cannot guess it");
-         return NULL;
-      }
-   }
-
-   enum pipe_texture_target target;
-   unsigned array_size = 1;
-   switch (shape->type) {
-   case RWA_TYPE_1D:
-   case RWA_TYPE_1D_ARRAY:
-      if (height != 1 || depth != 1) {
-         say(why, why_size, "a %s of %ux%ux%u: a 1D texture has one row and one slice",
-             type_name, width, height, depth);
-         return NULL;
-      }
-      target = shape->type == RWA_TYPE_1D ? PIPE_TEXTURE_1D : PIPE_TEXTURE_1D_ARRAY;
-      array_size = shape->type == RWA_TYPE_1D ? 1 : layers;
-      break;
-   case RWA_TYPE_2D:
-   case RWA_TYPE_2D_ARRAY:
-      if (depth != 1) {
-         say(why, why_size, "a %s with a depth of %u: a 2D texture has one slice, and an "
-                            "array of them is arrayLength and not depth", type_name, depth);
-         return NULL;
-      }
-      target = shape->type == RWA_TYPE_2D ? PIPE_TEXTURE_2D : PIPE_TEXTURE_2D_ARRAY;
-      array_size = shape->type == RWA_TYPE_2D ? 1 : layers;
-      break;
-   case RWA_TYPE_CUBE:
-   case RWA_TYPE_CUBE_ARRAY:
-      if (width != height || depth != 1) {
-         say(why, why_size, "a %s of %ux%ux%u: a cube's faces are square", type_name, width,
-             height, depth);
-         return NULL;
-      }
-      /* Gallium counts the six faces in array_size, so a cube array is six slices per
-       * cube. Metal counts them in the type instead, which is why this is a
-       * translation and not a copy.
-       */
-      target = shape->type == RWA_TYPE_CUBE ? PIPE_TEXTURE_CUBE : PIPE_TEXTURE_CUBE_ARRAY;
-      array_size = 6 * (shape->type == RWA_TYPE_CUBE ? 1 : layers);
-      break;
-   case RWA_TYPE_3D:
-      if (shape->array_length > 1) {
-         say(why, why_size, "a %s with an arrayLength of %u: Metal has no array of 3D "
-                            "textures", type_name, shape->array_length);
-         return NULL;
-      }
-      target = PIPE_TEXTURE_3D;
-      break;
-   case RWA_TYPE_2D_MULTISAMPLE:
-   case RWA_TYPE_2D_MULTISAMPLE_ARRAY:
-      /*
-       * Gallium has no multisample TARGET. A multisample texture is PIPE_TEXTURE_2D (or
-       * _2D_ARRAY) with nr_samples above one, and every per-sample thing hangs off that
-       * one number: freedreno multiplies the layout's bytes per texel by it
-       * (fd_resource_layout_init, "layout->cpp *= fd_resource_nr_samples"), and a
-       * framebuffer's sample count is read back off the attachment's resource rather
-       * than taken from the framebuffer state (util_framebuffer_get_num_samples). So
-       * the target is a plain 2D texture's and the sample count below is the whole of
-       * the difference.
-       */
-      if (depth != 1) {
-         say(why, why_size, "a %s with a depth of %u: a 2D texture has one slice, and an "
-                            "array of them is arrayLength and not depth", type_name, depth);
-         return NULL;
-      }
-      target = shape->type == RWA_TYPE_2D_MULTISAMPLE ? PIPE_TEXTURE_2D
-                                                      : PIPE_TEXTURE_2D_ARRAY;
-      array_size = shape->type == RWA_TYPE_2D_MULTISAMPLE ? 1 : layers;
-      break;
-   case RWA_TYPE_TEXTURE_BUFFER:
-      /* The frontend refuses a texture buffer by name as well (docs/air.md section 5);
-       * it is a buffer with a texture's interface, and rwa_buffer_create is where one
-       * comes from.
-       */
-      say(why, why_size, "a %s: this is a buffer behind a texture's interface, which the "
-                         "frontend refuses on the shader side too", type_name);
-      return NULL;
-   default:
-      UNREACHABLE("texture_type_name admitted a type this switch does not");
-   }
-
-   if (width == 0) {
-      say(why, why_size, "a %s that is no texels wide", type_name);
-      return NULL;
-   }
-   /*
-    * The sample count, by Metal's own rules about it -- and these are quoted rather than
-    * deduced. The sentences are in Metal itself, in the __cstring of
-    * /System/Library/Frameworks/Metal.framework/Metal (0x181b6915f and 0x181b690c5 in
-    * this device's shared cache), not in MetalTools: they are what every device enforces
-    * and not what the validation layer adds.
-    *
-    *   "MTLTextureDescriptor sampleCount must be > 1 for multisample textures."
-    *   "MTLTextureDescriptor mipmapLevelCount must equal 1 for multisample textures."
-    *
-    * A one-sample multisample texture is the tempting thing to allow, because Gallium
-    * would make one happily -- nr_samples 0 and 1 are the same resource -- and it would
-    * let the six multisample fragment shaders of AppleMetalGLRenderer run with their
-    * loop over samples executing once. It is refused because that is exactly a pass for
-    * the wrong reason: with one sample the sample index can only ever be 0, so a shader
-    * reading sample i and a shader ignoring i entirely print the same pixel, and the
-    * descriptor is one Metal would have refused.
-    */
-   if (!multisample && samples != 1) {
-      say(why, why_size, "a %s with a sampleCount of %u: only a multisample type has more "
-                         "than one sample per texel", type_name, samples);
-      return NULL;
-   }
-   if (multisample && samples < 2) {
-      say(why, why_size, "a %s with a sampleCount of %u: Metal's own rule is "
-                         "\"MTLTextureDescriptor sampleCount must be > 1 for multisample "
-                         "textures\", and a texture of one sample is a MTLTextureType2D",
-          type_name, shape->sample_count);
-      return NULL;
-   }
-   if (multisample && mips != 1) {
-      say(why, why_size, "a %s with a mipmapLevelCount of %u: Metal's own rule is "
-                         "\"MTLTextureDescriptor mipmapLevelCount must equal 1 for "
-                         "multisample textures\", and there is no filtered fetch from a "
-                         "multisample texture for a smaller level to serve", type_name,
-          mips);
-      return NULL;
-   }
-
-   /* A mip chain no larger than the texture: with more levels than halvings the extra
-    * ones are 1x1 of nothing, and a shader asking for level 7 of a 4x4 texture is a
-    * shader that believes something else about the image it was given.
-    */
-   unsigned halvings = 1;
-   for (unsigned e = MAX3(width, height, depth); e > 1; e >>= 1)
-      halvings++;
-   if (mips > halvings) {
-      say(why, why_size, "%u mip levels of a %ux%ux%u texture, which has %u", mips, width,
-          height, depth, halvings);
-      return NULL;
-   }
-
-   /* MTLTextureUsage, which decides one thing here: whether the GPU is told this
-    * texture can be stored to. MTLTextureUsageUnknown (zero) is Metal's "assume
-    * anything", so it means both; a usage with neither read nor write in it
-    * (PixelFormatView alone) still has to be allocatable and readable back, so it is
-    * given the sampled binding.
-    */
-   unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
-                    RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW;
-   if (shape->usage & ~known) {
-      say(why, why_size, "usage bits 0x%x are not MTLTextureUsage's, and this library will "
-                         "not guess what they allow", shape->usage & ~known);
-      return NULL;
-   }
-   bool read = shape->usage == 0 || (shape->usage & RWA_USAGE_SHADER_READ);
-   bool write = shape->usage == 0 || (shape->usage & RWA_USAGE_SHADER_WRITE);
-
-   /* A depth or stencil format turns the same usage bits into a different binding, and
-    * the difference is not a convention: Gallium has PIPE_BIND_DEPTH_STENCIL where it
-    * has PIPE_BIND_RENDER_TARGET for colour, and freedreno answers for a Z format only
-    * when asked about that one (a6xx/fd6_screen.cc hands the format to fd6_pipe2depth
-    * under PIPE_BIND_DEPTH_STENCIL and nothing else). Asked as a render target, every
-    * depth format would be declined with a sentence about the GPU that is really about
-    * the question.
-    *
-    * MTLTextureUsageShaderWrite on one is refused rather than dropped: Metal has no
-    * depth format a shader stores to and Gallium has no image binding for one, so the
-    * texture could only be bound where it would not be written -- which is the shape of
-    * failure this library exists to avoid. With usage 0, Metal's "assume anything", the
-    * write is simply not assumed.
-    */
-   /* A multisample texture is the other kind a shader cannot store to, and both sides
-    * say so. Metal's MSL has no writable multisample texture at all -- texture2d_ms
-    * takes access::read and nothing else -- and freedreno refuses
-    * PIPE_BIND_SHADER_IMAGE outright for any sample count above zero
-    * (a6xx/fd6_screen.cc, "if (sample_count > 0) return false"), which is the check
-    * that once held eighteen kernels on the wrong question (docs/metal.md 10.21). So an
-    * explicit MTLTextureUsageShaderWrite is refused by name, and usage 0 -- Metal's
-    * "assume anything" -- simply does not assume the write.
-    */
-   if (multisample && (shape->usage & RWA_USAGE_SHADER_WRITE)) {
-      say(why, why_size, "a %s with MTLTextureUsageShaderWrite: Metal has no multisample "
-                         "texture a shader stores to (texture2d_ms takes access::read and "
-                         "nothing else) and neither has this GPU, which declines an image "
-                         "binding for any sample count above one, so there is no binding "
-                         "this could be given", type_name);
-      return NULL;
-   }
-   if (multisample)
-      write = false;
-
-   bool depth_stencil = format_is_depth_stencil(fmt->pipe);
-   if (depth_stencil && (shape->usage & RWA_USAGE_SHADER_WRITE)) {
-      say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite: no shader stores to "
-                         "a depth or stencil texture, in Metal or on this GPU, so there is "
-                         "no binding this could be given", type_name, fmt->name);
-      return NULL;
-   }
-   if (depth_stencil)
-      write = false;
-
-   /* A compressed texture is written by the processor or by a blit from a buffer and only
-    * sampled: freedreno has no image or render target binding for a block format. */
-   bool compressed = util_format_is_compressed(fmt->pipe);
-   if (compressed && (shape->usage & (RWA_USAGE_SHADER_WRITE | RWA_USAGE_RENDER_TARGET))) {
-      say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite or RenderTarget: a "
-                         "compressed format can only be sampled", type_name, fmt->name);
-      return NULL;
-   }
-   if (compressed)
-      write = false;
-
-   unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
-                   (write ? PIPE_BIND_SHADER_IMAGE : 0) |
-                   ((shape->usage & RWA_USAGE_RENDER_TARGET) || (depth_stencil && !shape->usage)
-                       ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
-                       : 0);
-   if (!bind) {
-      bind = PIPE_BIND_SAMPLER_VIEW;
-      read = true;
-   }
-
-   /* Gallium counts a texture that is not multisampled as zero samples, not one,
-    * everywhere a sample count is asked for -- and the difference is not cosmetic here.
-    * freedreno's fd6_screen_is_format_supported refuses PIPE_BIND_SHADER_IMAGE outright
-    * when the sample count is above zero (a6xx/fd6_screen.cc: "if (sample_count > 0)
-    * return false"), so asking with one -- which is what `samples` holds for every
-    * texture this far, the multisample types having been refused above -- made the
-    * Adreno decline RGBA32Uint, RGBA32Float, R32*, RGBA8Unorm and every other format as
-    * a texture the shader writes. That was measured on the device: five candidates, all
-    * five refused with this file's own sentence, and no image kernel could be served.
-    * air_run never meets it because it never asks is_format_supported and creates its
-    * resources with nr_samples left at zero (air_run.c, image_shapes). So a
-    * non-multisample texture is zero samples to both the query and resource_create,
-    * and a multisample one is its own count to both.
-    */
-   unsigned query_samples = samples > 1 ? samples : 0;
-
-   /* Asked before it is allocated, so that a format the driver does not do for this
-    * binding is a sentence naming both rather than a NULL from resource_create naming
-    * neither. WHICH sample counts exist is the back end's answer and not a list here:
-    * freedreno's a6xx takes 1, 2 and 4 and declines 8 (a6xx/fd6_screen.cc,
-    * valid_sample_count, where 8 is commented out because it moves the LRZ width),
-    * while softpipe declines every count above one for every format and binding there
-    * is (softpipe/sp_screen.c: "if (sample_count > 1) return false", and
-    * caps->fake_sw_msaa, which asks the frontend to pretend with one sample).
-    */
-   if (!device->screen->is_format_supported(device->screen, fmt->pipe, target,
-                                            query_samples, query_samples, bind)) {
-      char ms[48] = "";
-      if (query_samples)
-         snprintf(ms, sizeof(ms), " of %u samples per texel", query_samples);
-      say(why, why_size, "%s cannot give %s as a %s%s%s%s", rwa_device_name(device),
-          fmt->name, type_name, ms,
-          write ? " the shader writes" : " the shader samples",
-          !(bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) ? ""
-             : depth_stencil ? " and tests depth in" : " and renders to");
-      return NULL;
-   }
-
-   struct rwa_texture *texture = calloc(1, sizeof(*texture));
-   if (!texture) {
-      say(why, why_size, "out of memory making a texture");
-      return NULL;
-   }
-   texture->device = device;
-   texture->references = 1;
-   texture->shape = *shape;
-   texture->format_name = fmt->name;
-   texture->layers = array_size;
-   texture->shader_read = read;
-   texture->shader_write = write;
-
-   struct pipe_resource templ = {
-      .target = target, .format = fmt->pipe,
-      .width0 = width, .height0 = height, .depth0 = depth,
-      .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
-      .bind = bind, .usage = PIPE_USAGE_DEFAULT };
-
-   if (import) {
-      /*
-       * Memory somebody else allocated, by the one route this port has: the ID goes where
-       * Linux puts a dmabuf file descriptor, and freedreno's import on Darwin already
-       * means exactly that (freedreno_bo.c, fd_bo_from_dmabuf_drm: "what comes in here is
-       * an IOSurface, and the file descriptor its ID", and the kernel answers it as
-       * kAnnibaleSurface). PIPE_BIND_SHARED is deliberately NOT added to the template:
-       * fd_resource_from_handle sets is_shared on the resource itself, which is the flag
-       * that matters, and a bind bit the is_format_supported query above was not made with
-       * would be a question asked twice and answered once.
-       *
-       * MiniIOSurface exposes linear storage without UBWC metadata. Its global
-       * 64-byte row alignment can be smaller than freedreno's format-specific pitch.
-       */
-      struct winsys_handle whandle = {
-         .type = import->kms_handle ? WINSYS_HANDLE_TYPE_KMS : WINSYS_HANDLE_TYPE_FD,
-         .handle = import->kms_handle ? import->kms_handle : (unsigned) import->id,
-         .stride = import->row_bytes,
-         .offset = import->offset,
-         .modifier = DRM_FORMAT_MOD_LINEAR,
-      };
-
-      /* fdl6_layout_image's explicit linear layout aligns power-of-two texels
-       * to max(64 bytes, 16 pixels). Three-component formats use the next
-       * power-of-two texel size times 64. Keep this check paired with the
-       * actual fdl layout tests; MiniIOSurface's global row mask is insufficient.
-       * tools/mesa/fdl6-linear-import-pitch.patch lowers that for the two cases
-       * it serves, the same way fd6_resource.cc does: an import only sampled needs a
-       * whole number of texels (iconservicesagent's RGBA16Float icon surfaces have
-       * rows of 992 and 1248 bytes), and a colour target 64 bytes, which freedreno
-       * then renders in sysmem (SpringBoard renders into a 120-texel RGBA16Float
-       * surface of 960 bytes a row).
-       */
-      unsigned texel = util_format_get_blocksize(fmt->pipe);
-      bool sample_only = !(bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |
-                                   PIPE_BIND_SHADER_IMAGE));
-      bool colour_target = !sample_only &&
-                           !(bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SHADER_IMAGE));
-      unsigned pitch_align = sample_only ? texel
-         : colour_target ? 64
-         : util_is_power_of_two_or_zero(texel) ? MAX2(64, 16 * texel)
-         : 64 * util_next_power_of_two(texel);
-      if (import->row_bytes < width * texel) {
-         say(why, why_size, "IOSurface %d has %u bytes a row, and %u texels of %u bytes "
-                            "need at least %u: this GPU's import refuses a pitch narrower "
-                            "than the image", import->id, import->row_bytes, width, texel,
-             width * texel);
-         free(texture);
-         return NULL;
-      }
-      if (import->row_bytes % pitch_align != 0) {
-         say(why, why_size, "IOSurface %d has %u bytes a row for %s (%u bytes per texel); "
-                            "freedreno explicit linear import requires a multiple of %u "
-                            "bytes (fdl6_layout_image)", import->id, import->row_bytes,
-             fmt->name, texel, pitch_align);
-         free(texture);
-         return NULL;
-      }
-
-      /* null_sw_winsys has no external-memory import. Validate the supplied
-       * layout first so host tests can distinguish malformed pitches.
-       */
-      if (device->software || !device->screen->resource_from_handle) {
-         say(why, why_size, "%s imports no memory: IOSurface %d, %ux%u %s of %s, "
-                            "%u bytes a row; pitch checks passed, but this backend "
-                            "cannot import external storage", rwa_device_name(device),
-             import->id, width, height, type_name, fmt->name, import->row_bytes);
-         free(texture);
-         return NULL;
-      }
-
-      texture->res = device->screen->resource_from_handle(device->screen, &templ, &whandle,
-                                                          PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
-      if (!texture->res) {
-         say(why, why_size, "%s resource_from_handle failed for IOSurface %d: %ux%u %s "
-                            "of %s, row bytes %u, offset %u, linear pitch alignment %u. "
-                            "The driver returned no detailed failure reason; inspect "
-                            "its layout, buffer import and kernel logs",
-             rwa_device_name(device), import->id, width, height, type_name, fmt->name,
-             import->row_bytes, import->offset, pitch_align);
-         free(texture);
-         return NULL;
-      }
-      return texture;
-   }
-
-   texture->res = device->screen->resource_create(device->screen, &templ);
-   if (!texture->res) {
-      say(why, why_size, "the GPU driver would not allocate a %ux%ux%u %s of %s. After a few "
-                         "dozen allocations in one boot this driver starts refusing outright "
-                         "(docs/air.md section 4)", width, height, depth, type_name,
-          fmt->name);
-      free(texture);
-      return NULL;
-   }
-   return texture_start_zeroed(device, texture);
-}
-
-struct rwa_texture *
-rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
-                   char *why, size_t why_size)
-{
-   RWA_LOCKED;
-   return texture_of_shape(device, shape, NULL, why, why_size);
-}
-
-struct rwa_texture *
-rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_shape *shape,
-                         int surface_id, unsigned offset, unsigned row_bytes, char *why,
-                         size_t why_size)
-{
-   RWA_LOCKED;
-   /*
-    * A surface ID of zero is not a surface. IOSurfaceGetID answers 0 for one that was
-    * never made shareable, and the kernel's table has nothing at 0 either, so this would
-    * reach freedreno as an import of nothing and come back as the pitch sentence above --
-    * which would name the wrong thing.
-    */
-   if (surface_id <= 0) {
-      say(why, why_size, "IOSurface %d is not a surface: an ID of zero is what a surface "
-                         "that was never made shareable answers, and there is nothing for "
-                         "the kernel to look up", surface_id);
-      return NULL;
-   }
-   const struct rwa_surface_import import = {
-      .id = surface_id, .offset = offset, .row_bytes = row_bytes };
-
-   return texture_of_shape(device, shape, &import, why, why_size);
-}
+#include "air_metal_allocation.inc"
 
 #include "air_metal_texture.inc"
 #include "air_metal_fence.inc"
@@ -2044,6 +1505,8 @@ rwa_sampler_create(struct rwa_device *device, const struct rwa_sampler_state *st
       return NULL;
    }
    sampler->device = device;
+   sampler->cubic = state->min_filter == RWA_FILTER_CUBIC ||
+                    state->mag_filter == RWA_FILTER_CUBIC;
    sampler->cso = device->pipe->create_sampler_state(device->pipe, &st);
    /* and the same state once more with the comparison switched on, for the slots a
     * sample_compare reads: struct rwa_sampler says why there have to be two. The
@@ -2448,19 +1911,13 @@ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
           kind, member, r->argbuf_set, table_count, table_count == 1 ? "" : "s");
       return -1;
    }
-
-   /*
-    * THE REFUSAL THIS FEATURE IS MOSTLY MADE OF: a buffer is bound there, and it was
-    * never filled through an MTLArgumentEncoder.
-    *
-    * Metal's argument buffer holds 8-byte handles, and an application may put them there
-    * by any means: the processor writing them, a compute kernel writing them, a blit
-    * copying them from another buffer. This library binds a member from the RECORD an
-    * encoder left and never from the buffer's contents, so for those three there is
-    * nothing to bind -- and nothing distinguishes such a buffer from a correctly encoded
-    * one except the absence of that record. The alternative to this sentence is not a
-    * worse picture, it is drawing over whatever resource index 0 happens to hold.
-    */
+   /* Inline `air.indirect_constant` bytes read straight from the bound set buffer. */
+   if (r->argbuf_id == ~0u && r->kind == AIR_RESOURCE_CONSTANT_BUFFER) {
+      if (buffer) *buffer = bind->buffer;
+      if (offset) *offset = bind->offset;
+      return 0;
+   }
+   /* Resource descriptors must have been recorded via MTLArgumentEncoder. */
    if (rwa_argbuf_encoded_members(bind->buffer, bind->offset) == 0) {
       say(why, why_size, "the buffer bound as the argument buffer at Metal buffer index "
                          "%u (offset %zu) was never filled through an MTLArgumentEncoder, "
@@ -2603,6 +2060,39 @@ declare_slot_element(const char *type_name, struct rwa_slot *slot)
  * the instructions for the same reason everything else here is: a `constexpr sampler`
  * carrying compare_func::less is still a plain sampler to every sample() that reads it.
  */
+/* Track the slots reachable through a sampler select. Other computed indices
+ * retain all slots so a capability check cannot assume one filter. */
+static unsigned
+sampler_slot_mask(nir_def *value, unsigned base)
+{
+   const unsigned all = (1u << RWA_MAX_TEXTURES) - 1;
+   if (!value) return all;
+   nir_instr *in = nir_def_instr(value);
+   nir_src src = nir_src_for_ssa(value);
+   if (nir_src_is_const(src)) {
+      uint64_t slot = (uint64_t)base + nir_src_as_uint(src);
+      return slot < RWA_MAX_TEXTURES ? 1u << slot : all;
+   }
+   if (in->type != nir_instr_type_alu) return all;
+   nir_alu_instr *alu = nir_instr_as_alu(in);
+   if (alu->op == nir_op_bcsel) {
+      if (nir_src_is_const(alu->src[0].src))
+         return sampler_slot_mask(alu->src[nir_src_as_bool(alu->src[0].src) ? 1 : 2].src.ssa,
+                                  base);
+      return sampler_slot_mask(alu->src[1].src.ssa, base) |
+             sampler_slot_mask(alu->src[2].src.ssa, base);
+   }
+   if (alu->op == nir_op_iadd) {
+      for (unsigned i = 0; i < 2; i++) {
+         if (!nir_src_is_const(alu->src[i].src)) continue;
+         uint64_t next = (uint64_t)base + nir_src_as_uint(alu->src[i].src);
+         if (next >= RWA_MAX_TEXTURES) return all;
+         return sampler_slot_mask(alu->src[1-i].src.ssa, next);
+      }
+   }
+   return all;
+}
+
 static void
 slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
             bool compare_sampler[RWA_MAX_TEXTURES])
@@ -2628,6 +2118,19 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
                   compare_sampler[t->sampler_index] = true;
                if (t->is_shadow && binding < RWA_MAX_TEXTURES)
                   slots[binding].shadow = true;
+               if (nir_tex_instr_need_sampler(t)) {
+                  int offset = nir_tex_instr_src_index(t, nir_tex_src_sampler_offset);
+                  unsigned mask = offset < 0 ?
+                     (t->sampler_index < RWA_MAX_TEXTURES ? 1u << t->sampler_index :
+                      (1u << RWA_MAX_TEXTURES) - 1) :
+                     sampler_slot_mask(t->src[offset].src.ssa, t->sampler_index);
+                  if (nir_tex_instr_src_index(t, nir_tex_src_texture_offset) >= 0) {
+                     for (unsigned k = 0; k < RWA_MAX_TEXTURES; k++)
+                        slots[k].sampler_mask |= mask;
+                  } else if (binding < RWA_MAX_TEXTURES) {
+                     slots[binding].sampler_mask |= mask;
+                  }
+               }
             } else if (instr->type == nir_instr_type_intrinsic) {
                nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
                if (in->intrinsic == nir_intrinsic_image_load)
@@ -2683,25 +2186,11 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
    }
 }
 
+#include "air_metal_rgb2p.inc"
 #include "air_metal_yuv.inc"
+#include "air_metal_bicubic.inc"
 #include "air_metal_compute.inc"
 
-/* Wait for the work, and say so when it does not come.
- *
- * This matters more than it looks. On 20 October a dispatch hung the GPU -- our own
- * driver said "gpu: no answer: submission 2 is the last, the core has done 1" -- and
- * every dispatch for the rest of that boot was accepted, returned, and did nothing.
- * air_run did not wait on a fence, so it printed the buffer it had filled itself as
- * though the GPU had answered: 21 of the 47 kernels of one run were vacuous that way
- * before anyone noticed (docs/air.md section 5). A driver that returned such a buffer
- * to an application would be worse off than air_run, because nobody is reading the
- * numbers.
- *
- * `required` is the difference between the two callers. After a launch_grid there is
- * work outstanding, so a driver that hands over no fence has left nobody able to tell
- * whether the GPU finished, and that is a failure. rwa_finish may be called with
- * nothing outstanding at all, and then no fence means there was nothing to wait for.
- */
 static int
 finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                   char *why, size_t why_size)
@@ -2709,10 +2198,8 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
    struct pipe_fence_handle *fence = NULL;
 
    device->pipe->flush(device->pipe, &fence, 0);
+   device->submit_seq++;
    if (fence) {
-      /* The fence of the flush that carried the work, or of an earlier one that
-       * nothing has waited for: a flush with nothing to send gives none, and the
-       * frame it already handed over is still outstanding. */
       device->screen->fence_reference(device->screen, &device->pending, NULL);
       device->pending = fence;
    }
@@ -2729,7 +2216,7 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                                             RWA_FENCE_TIMEOUT_NS);
    device->screen->fence_reference(device->screen, &device->pending, NULL);
    if (!done) {
-      say(why, why_size, "the GPU did not finish the %s within two seconds. Anything in "
+      say(why, why_size, "the GPU did not finish the %s in time. Anything in "
                          "the buffers is what was put there, not what the shader "
                          "computed. The likeliest reason is the shader's input: a "
                          "kernel whose buffers carry counts, indices or sentinels, "
@@ -2743,11 +2230,6 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
    return 0;
 }
 
-/* Hand the work over without waiting for it, keeping the fence for rwa_finish: a draw does not
- * finish itself (rwa_render_draw), the caller submits at the end of a command buffer and waits
- * when Metal says to. A wait of no time on the fence gives the kernel the submissions freedreno
- * merged (tools/mesa/fd-submit-merge.patch); the fence nobody has taken yet stays on the device.
- */
 int
 rwa_flush(struct rwa_device *device, char *why, size_t why_size)
 {
@@ -2756,6 +2238,7 @@ rwa_flush(struct rwa_device *device, char *why, size_t why_size)
 
    (void)why, (void)why_size;
    device->pipe->flush(device->pipe, &fence, 0);
+   device->submit_seq++;
    if (fence) {
       device->screen->fence_finish(device->screen, NULL, fence, 0);
       device->screen->fence_reference(device->screen, &device->pending, NULL);
@@ -2941,8 +2424,10 @@ texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *
     * slot_element's -- shared with the query so that what a caller is told to bind and
     * what it is refused for cannot be two different things.
     */
-   nir_alu_type want = util_format_is_pure_uint(texture_format(t)) ? nir_type_uint
-                     : util_format_is_pure_sint(texture_format(t)) ? nir_type_int
+   enum pipe_format sampled = texture_format(rgb2p_format(t->shape.pixel_format) && t->chroma
+                                               ? t->storage_owner : t);
+   nir_alu_type want = util_format_is_pure_uint(sampled) ? nir_type_uint
+                     : util_format_is_pure_sint(sampled) ? nir_type_int
                                                                    : nir_type_float;
    nir_alu_type have;
    const char *have_word;
@@ -3067,7 +2552,17 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
          struct rwa_buffer *b = mbuffer;
 
          if (!member) {
-            if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
+            bool unbound = r->index >= bindings->buffer_count || !bindings->buffers[r->index];
+
+            if (unbound && r->kind == AIR_RESOURCE_DEVICE_BUFFER && r->nullable)
+               break;
+            /* Metal lets a pointer argument go unbound where the shader does not read through
+             * it: Tungsten's fragment_main walks `const float4 *shaderP` only for sprites with
+             * shader opcodes, and Photos binds nothing there for the grid. A reference argument
+             * carries air.buffer_size and must be bound. */
+            if (unbound && r->kind == AIR_RESOURCE_CONSTANT_BUFFER && r->size == 0)
+               break;
+            if (unbound) {
                say(why, why_size, "%s reads buffer %u and %u buffer%s bound", name,
                    r->index, bindings->buffer_count,
                    bindings->buffer_count == 1 ? " was" : "s were");
@@ -3204,6 +2699,9 @@ draw_mark(void)
  */
 struct rwa_bound {
    unsigned num_ssbo, num_views, num_images, num_samplers;
+   /* Bytes for the folded constant buffers bound at the last UBO slot (air_entry.inc);
+    * user_buffer uploads happen at the draw, so it lives until unbind_stage. */
+   void *const_win;
 };
 
 /*
@@ -3276,7 +2774,7 @@ bind_phase_done(uint64_t began)
 
 static int
 bind_stage(struct rwa_device *device, mesa_shader_stage stage,
-           const struct air_shader_info *info, void **own_sampler,
+           const struct air_shader_info *info, const struct rwa_slot *slots, void **own_sampler,
            const bool *compare_sampler, const struct rwa_yuv_key *yuv,
            const struct rwa_bindings *bindings, const struct rwa_buffer_bind *table,
            unsigned table_count, const char *name, struct rwa_bound *bound, char *why,
@@ -3284,6 +2782,17 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
 {
    struct pipe_context *pipe = device->pipe;
    uint64_t entry = draw_mark();
+
+   /* The folded-constants window has to exist before the loop copies each folded
+    * buffer's bytes into it; it is bound once after the loop. */
+   if (info->const_win_size) {
+      bound->const_win = calloc(1, info->const_win_size);
+      if (!bound->const_win) {
+         say(why, why_size, "%s could not allocate %u bytes of folded constants", name,
+             info->const_win_size);
+         return -1;
+      }
+   }
 
    /* Each buffer bound as whatever the shader declared the index to be. Metal has one
     * [[buffer(n)]] index space and Gallium has two, so a `constant` parameter is a UBO
@@ -3303,6 +2812,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    struct pipe_image_view images[RWA_MAX_IMAGES] = { 0 };
    void *samplers[RWA_MAX_TEXTURES] = { 0 };
    unsigned num_views = 0, num_images = 0, num_samplers = 0;
+   unsigned rgb2p_samples = 0, cubic_samplers = 0, unlowered_cubic = 0;
 
    uint64_t resolve_mark = draw_mark();
 
@@ -3328,10 +2838,10 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          switch (r->kind) {
          case AIR_RESOURCE_DEVICE_BUFFER:
          case AIR_RESOURCE_CONSTANT_BUFFER:
-            b = bindings->buffers[r->index];
+            b = r->index < bindings->buffer_count ? bindings->buffers[r->index] : NULL;
             /* and Metal's own offset on it, which check_bindings has already judged */
-            if (direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
-                                     why_size) != 0)
+            if (b && direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
+                                          why_size) != 0)
                return -1;
             break;
          case AIR_RESOURCE_TEXTURE:
@@ -3354,6 +2864,22 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                                "slots for", name, r->index, (unsigned)ARRAY_SIZE(sb));
             return -1;
          }
+         if (!b) {
+            if (!device->null_ssbo) {
+               device->null_ssbo = pipe_buffer_create(device->screen,
+                                                      PIPE_BIND_SHADER_BUFFER,
+                                                      PIPE_USAGE_IMMUTABLE, 16);
+               if (!device->null_ssbo) {
+                  say(why, why_size, "%s could not allocate placeholder SSBO", name);
+                  return -1;
+               }
+            }
+            sb[r->index].buffer = device->null_ssbo;
+            sb[r->index].buffer_offset = 0;
+            sb[r->index].buffer_size = 0;
+            num_ssbo = MAX2(num_ssbo, r->index + 1);
+            break;
+         }
          sb[r->index].buffer = b->res;
          /* Metal's own `offset:`, for a member of a set and for a buffer argument
           * alike, and an offset this GPU cannot fetch from has already been refused by
@@ -3375,6 +2901,52 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                                "Gallium has slots for", name, r->index,
                 (unsigned)PIPE_MAX_CONSTANT_BUFFERS);
             return -1;
+         }
+         if (r->const_win) {
+            /* Folded past the sixteen UBO slots (air_entry.inc): its bytes go into the
+             * window bound once below at the last slot; an unbound or unmapped buffer
+             * leaves the zeros calloc wrote, which is what it read before. */
+            if (b && b->map && bound->const_win)
+               memcpy((char *)bound->const_win + r->win_base, (const char *)b->map + boffset,
+                      MIN2((size_t)r->size, b->size - MIN2(b->size, boffset)));
+            break;
+         }
+         if (!b) {   /* an unbound pointer argument (check_bindings): a page of zeros */
+            /* (once a shader and index: a shader that does read it computes with zeros) */
+            static char said[16][96];
+            char line[160], key[96];
+
+            snprintf(key, sizeof key, "%s %u", name, r->index);
+            for (unsigned i = 0; i < 16; i++) {
+               if (!strcmp(said[i], key))
+                  break;
+               if (!said[i][0]) {
+                  snprintf(said[i], sizeof said[i], "%s", key);
+                  int n = snprintf(line, sizeof line, "air: %s: constant buffer %u unbound, zeros given\n",
+                                   name, r->index);
+                  if (n > 0)
+                     (void) write(STDOUT_FILENO, line, MIN2(n, (int)sizeof line - 1));
+                  break;
+               }
+            }
+            if (!device->null_ubo) {
+               static const uint8_t zeros[4096];
+
+               device->null_ubo = pipe_buffer_create_with_data(pipe, PIPE_BIND_CONSTANT_BUFFER,
+                                                               PIPE_USAGE_IMMUTABLE, sizeof(zeros),
+                                                               zeros);
+               if (!device->null_ubo) {
+                  say(why, why_size, "%s could not allocate placeholder constant buffer", name);
+                  return -1;
+               }
+            }
+            struct pipe_constant_buffer none = {
+               .buffer = device->null_ubo,
+               .buffer_size = 4096,
+            };
+
+            pipe->set_constant_buffer(pipe, stage, r->slot, &none);
+            break;
          }
          size_t left = b->size - MIN2(b->size, boffset);
          /*
@@ -3403,7 +2975,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          }
          uint64_t cb_mark = draw_mark();
 
-         pipe->set_constant_buffer(pipe, stage, r->index, &cb);
+         pipe->set_constant_buffer(pipe, stage, r->slot, &cb);
          bind_phase_add(BIND_PHASE_CONSTANT, cb_mark);
          break;
       }
@@ -3413,6 +2985,8 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             num_views = MAX2(num_views, r->index + 1);
             break;
          }
+         if (t->chroma && rgb2p_format(t->shape.pixel_format) && !rgb2p_full(t->shape.pixel_format))
+            rgb2p_samples |= 1u << r->index;
          /* The view is made once and kept with the texture: a device has one context,
           * so a view of this texture is a view for every pipeline that will sample it.
           */
@@ -3420,7 +2994,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             return -1;
          views[r->index] = t->view;
          num_views = MAX2(num_views, r->index + 1);
-         if (t->chroma) {
+         if (t->chroma && !rgb2p_format(t->shape.pixel_format)) {
             unsigned uv = yuv->uv_slot[r->index];
             if (!texture_ensure_sampler_view(device, pipe, t->chroma, uv, why, why_size))
                return -1;
@@ -3466,6 +3040,11 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
 
       case AIR_RESOURCE_SAMPLER:
          if (r->inline_sampler) {
+            if (r->sampler.mag_filter == AIR_SAMPLER_BICUBIC ||
+                r->sampler.min_filter == AIR_SAMPLER_BICUBIC) {
+               cubic_samplers |= 1u << r->index;
+               if (!rgb2p_inline_filter(r)) unlowered_cubic |= 1u << r->index;
+            }
             /* The shader's own word, built once and kept with the pipeline. It goes
              * through Metal's vocabulary on the way (sampler_state_from_air), which is
              * what makes this sampler and one a driver creates from
@@ -3511,6 +3090,10 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             }
             samplers[r->index] = own_sampler[r->index];
          } else {
+            if (sm->cubic) {
+               cubic_samplers |= 1u << r->index;
+               unlowered_cubic |= 1u << r->index;
+            }
             /* Metal's sampler, and the instruction's choice of which of its two state
              * objects: struct rwa_sampler.
              */
@@ -3525,6 +3108,15 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
       }
    }
 
+   for (unsigned i = 0; i < RWA_MAX_TEXTURES; i++) {
+      if ((rgb2p_samples & (1u << i)) && (slots[i].sampler_mask & cubic_samplers) &&
+          (stage == MESA_SHADER_VERTEX || !(yuv->rgb2p & (1u << i)) ||
+           (slots[i].sampler_mask & unlowered_cubic))) {
+         say(why, why_size, "combined RGB2P texture %u uses an unsupported cubic sampler", i);
+         return -1;
+      }
+   }
+
    bind_phase_add(BIND_PHASE_RESOLVE, resolve_mark);
    bind_phase_resources += info->num_resources;
 
@@ -3535,7 +3127,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    uint64_t defaults_mark = draw_mark();
 
    for (unsigned i = 0; i < num_views; i++) {
-      if (!views[i] || samplers[i])
+      if (samplers[i])
          continue;
       samplers[i] = default_sampler(device);
       if (!samplers[i]) {
@@ -3569,6 +3161,22 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    bind_phase_add(BIND_PHASE_SAMPLERS, mark);
    bind_phase_done(entry);
 
+   if (bound->const_win) {
+      pipe->set_constant_buffer(pipe, stage, AIR_UBO_SLOTS - 1,
+                                &(struct pipe_constant_buffer){
+                                   .user_buffer = bound->const_win,
+                                   .buffer_size = info->const_win_size });
+      static unsigned win_said;
+      if (win_said++ < 16) {
+         char line[160];
+         int n = snprintf(line, sizeof line,
+                          "air: %s: %u bytes of folded constants at UBO slot %u\n", name,
+                          info->const_win_size, AIR_UBO_SLOTS - 1);
+         if (n > 0)
+            (void) write(STDOUT_FILENO, line, MIN2(n, (int)sizeof line - 1));
+      }
+   }
+
    bound->num_ssbo = num_ssbo;
    bound->num_views = num_views;
    bound->num_images = num_images;
@@ -3587,6 +3195,7 @@ unbind_stage(struct rwa_device *device, mesa_shader_stage stage,
              const struct rwa_bound *bound)
 {
    struct pipe_context *pipe = device->pipe;
+   free(bound->const_win);
    if (bound->num_views)
       pipe->set_sampler_views(pipe, stage, 0, 0, bound->num_views, NULL);
    if (bound->num_images)
@@ -3850,7 +3459,6 @@ rwa_module_textures(struct rwa_device *device, const void *bitcode, size_t size,
                     const char *entry, struct rwa_texture_decl *out, unsigned max,
                     unsigned *count, char *why, size_t why_size)
 {
-   RWA_LOCKED;
    if (count)
       *count = 0;
    if (!device) {
@@ -3998,7 +3606,6 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
                    const char *entry, struct rwa_argbuf_layout *out, unsigned max,
                    unsigned *count, char *why, size_t why_size)
 {
-   RWA_LOCKED;
    if (count)
       *count = 0;
    if (!device) {
@@ -4072,6 +3679,10 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
          l->metal_index = r->argbuf_set;
          l->alignment = 8;
       }
+      if (r->argbuf_id == ~0u) {
+         l->encoded_length = MAX2(l->encoded_length, r->size);
+         continue;
+      }
 
       if (l->member_count >= RWA_MAX_ARGBUF_MEMBERS) {
          say(why, why_size, "the argument buffer %s declares at Metal buffer index %u has "
@@ -4104,15 +3715,9 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
 
    for (unsigned k = 0; k < n; k++) {
       struct rwa_argbuf_layout *l = &out[k];
-
-      /* The ids have to be 0..member_count-1 with nothing missing and nothing twice,
-       * because that is what makes `8 x members` the length Metal would have answered.
-       * A set that is not dense is refused by name: the alternative is an application
-       * allocating its buffer too short and encoding one member over another.
-       */
       uint64_t seen = 0;
       for (unsigned i = 0; i < l->member_count; i++) {
-         if (l->members[i].id >= l->member_count) {
+         if (l->encoded_length == 0 && l->members[i].id >= l->member_count) {
             say(why, why_size, "the argument buffer %s declares at Metal buffer index %u "
                                "has %u members and one of them (`%s`) is id %u: Metal's "
                                "encodedLength is over the highest id, so this library "
@@ -4131,7 +3736,8 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
          }
          seen |= 1ull << l->members[i].id;
       }
-      l->encoded_length = 8 * l->member_count;
+      if (l->encoded_length == 0)
+         l->encoded_length = 8 * l->member_count;
    }
 
    if (count)
@@ -4610,28 +4216,8 @@ static void *
 make_stage_cso(struct rwa_device *device, nir_shader *nir, const struct air_shader_info *info,
                const struct rwa_yuv_key *yuv, char *why, size_t why_size)
 {
-   nir_shader *clone = nir_shader_clone(NULL, nir);
-   if (!clone) {
-      say(why, why_size, "out of memory compiling a shader stage");
-      return NULL;
-   }
-   if ((yuv && !lower_yuv(clone, yuv, why, why_size)) ||
-       !lower_half_for_backend(clone, device, info, why, why_size)) {
-      ralloc_free(clone);
-      return NULL;
-   }
-   finalize_for_gallium(clone, device->screen);
-
-   struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
-   struct pipe_context *pipe = device->pipe;
-   void *cso = nir->info.stage == MESA_SHADER_VERTEX
-                  ? pipe->create_vs_state(pipe, &templ)
-                  : pipe->create_fs_state(pipe, &templ);
-   if (!cso)
-      say(why, why_size, "%s would not compile the %s stage",
-          device->screen->get_name(device->screen),
-          nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
-   return cso;
+   nir_shader *clone = prepare_stage_nir(device, nir, info, yuv, why, why_size);
+   return clone ? create_stage_cso(device, clone, nir->info.stage, why, why_size) : NULL;
 }
 
 /* Whether a vertex shader reads vertex attributes, which used to be the one thing the
@@ -5118,229 +4704,7 @@ rt_blend_equal(const struct pipe_rt_blend_state *a, const struct pipe_rt_blend_s
  * fragment shader and every one of air_metal_test's own designated initialisers is that
  * case, so the proven path is not merely preserved, it is the same struct.
  */
-static bool
-blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen *screen,
-                       struct pipe_blend_state *out, unsigned *enabled_mask,
-                       unsigned *write_masks, char *why, size_t why_size)
-{
-   *out = (struct pipe_blend_state){ .rt[0].colormask = PIPE_MASK_RGBA };
-   *enabled_mask = 0;
-   *write_masks = 0;
-
-   if (shape->color_blend_count == 0) {
-      /* The state every draw before now used, and the mask reported for it is the
-       * PIPE_MASK_RGBA actually programmed on render target 0 -- which governs them all
-       * with independent blending off.
-       */
-      for (unsigned i = 0; i < shape->color_count && i < 8; i++)
-         *write_masks |= PIPE_MASK_RGBA << (4 * i);
-      return true;
-   }
-   if (shape->color_blend_count < shape->color_count) {
-      say(why, why_size, "this pipeline has %u colour attachment%s and blend state for "
-                         "only %u: the attachment%s after that would silently draw with "
-                         "blending off and all four channels written, which is what a "
-                         "struct filled in only as far as the caller cared about looks "
-                         "like", shape->color_count, shape->color_count == 1 ? "" : "s",
-          shape->color_blend_count, shape->color_count - shape->color_blend_count == 1
-                                       ? "" : "s");
-      return false;
-   }
-   if (shape->color_blend_count > 8) {
-      say(why, why_size, "blend state for %u colour attachments, and Metal's descriptor "
-                         "has eight", shape->color_blend_count);
-      return false;
-   }
-
-   out->max_rt = shape->color_count ? shape->color_count - 1 : 0;
-
-   for (unsigned i = 0; i < shape->color_count; i++) {
-      const struct rwa_color_blend *b = &shape->color_blend[i];
-      struct pipe_rt_blend_state *rt = &out->rt[i];
-      char what[160];
-      unsigned v;
-
-      snprintf(what, sizeof(what), "colour attachment %u's writeMask", i);
-      if (!color_write_mask_from_metal(b->write_mask, &v, what, why, why_size))
-         return false;
-      rt->colormask = v;
-      *write_masks |= v << (4 * i);
-
-      if (!b->blending_enabled) {
-         /*
-          * AND NOTHING ELSE OF THIS ENTRY IS READ, which is Metal's own rule -- with
-          * blending disabled the source replaces the destination and the factors and
-          * operations are not consulted -- and on this device it is also the difference
-          * between a correct home screen and a doubly blended one.
-          *
-          * 504 of the 1079 pipelines in this device's own CoreAnimation archive blend
-          * INSIDE THE FRAGMENT SHADER and leave this descriptor untouched, at Apple's
-          * defaults: source factor One, write mask 0xf, both operations Add. Every one of
-          * those fields is non-zero, so any rule of the form "some field is set,
-          * therefore this descriptor means to blend" would enable the blender for all
-          * 504 and blend them twice. `blendingEnabled` is the only field that says so,
-          * and a refusal over a factor such a pipeline was never going to use would
-          * refuse a perfectly legal one.
-          */
-         rt->blend_enable = 0;
-         continue;
-      }
-
-      /*
-       * Blending on an integer attachment has no meaning, and NOTHING BELOW THIS LINE
-       * would say so. Metal forbids it, GL and Vulkan forbid it, and in Mesa the refusal
-       * lives in the GL state tracker (st_atom_blend.c skips blend_enable for a draw
-       * buffer in _IntegerDrawBuffers) -- which this library does not go through.
-       * freedreno excludes pure-integer formats from PIPE_BIND_BLENDABLE as a
-       * CAPABILITY (fd6_screen.cc) and then programs the blender with whatever it is
-       * given; softpipe has no integer guard in sp_quad_blend.c at all and would
-       * reinterpret the integer bit patterns as floats. So the sentence has to be
-       * written here, with the format named.
-       */
-      const struct rwa_pixel_format *pf = pixel_format(shape->color_format[i]);
-      if (pf && util_format_is_pure_integer(pf->pipe)) {
-         say(why, why_size, "colour attachment %u is %s and this pipeline enables "
-                            "blending on it: a blend equation over integers has no "
-                            "defined meaning in Metal, in GL or in Vulkan", i, pf->name);
-         return false;
-      }
-
-      rt->blend_enable = 1;
-      *enabled_mask |= 1u << i;
-
-      snprintf(what, sizeof(what), "colour attachment %u's rgbBlendOperation", i);
-      if (!blend_operation_from_metal(b->rgb_blend_operation, &v, what, why, why_size))
-         return false;
-      rt->rgb_func = v;
-      snprintf(what, sizeof(what), "colour attachment %u's alphaBlendOperation", i);
-      if (!blend_operation_from_metal(b->alpha_blend_operation, &v, what, why, why_size))
-         return false;
-      rt->alpha_func = v;
-
-      snprintf(what, sizeof(what), "colour attachment %u's sourceRGBBlendFactor", i);
-      if (!blend_factor_from_metal(b->source_rgb_blend_factor, false, &v, what, why,
-                                   why_size))
-         return false;
-      rt->rgb_src_factor = v;
-      snprintf(what, sizeof(what), "colour attachment %u's destinationRGBBlendFactor", i);
-      if (!blend_factor_from_metal(b->destination_rgb_blend_factor, false, &v, what, why,
-                                   why_size))
-         return false;
-      rt->rgb_dst_factor = v;
-      snprintf(what, sizeof(what), "colour attachment %u's sourceAlphaBlendFactor", i);
-      if (!blend_factor_from_metal(b->source_alpha_blend_factor, true, &v, what, why,
-                                   why_size))
-         return false;
-      rt->alpha_src_factor = v;
-      snprintf(what, sizeof(what), "colour attachment %u's destinationAlphaBlendFactor",
-               i);
-      if (!blend_factor_from_metal(b->destination_alpha_blend_factor, true, &v, what, why,
-                                   why_size))
-         return false;
-      rt->alpha_dst_factor = v;
-
-      /*
-       * MIN AND MAX WITH A FACTOR OTHER THAN ONE, refused by name, and this is the one
-       * refusal here that is about a disagreement between the two SPECIFICATIONS rather
-       * than about something missing.
-       *
-       * Metal writes one equation for every operation -- source times its factor OP
-       * destination times its factor -- so under Metal's own reading
-       * MTLBlendOperationMin with a source factor of SourceAlpha takes the minimum of
-       * the SCALED terms. GL does not: it defines MIN and MAX as min(Cs, Cd) and
-       * max(Cs, Cd) with the factors IGNORED.
-       *
-       * Gallium's own convention is GL's, and it is enforced NOWHERE BELOW THE STATE
-       * TRACKER: st_atom_blend.c rewrites both factors to PIPE_BLENDFACTOR_ONE when the
-       * equation is GL_MIN or GL_MAX ("Min/max are special"), and that is the only place
-       * it happens. Below it the two back ends behind this library do different things
-       * with a factor that survives -- softpipe multiplies into source[] and
-       * blend_dest[] and THEN takes the minimum (sp_quad_blend.c), while fd6_blend.cc
-       * writes the factors into A6XX_RB_MRT_BLEND_CONTROL beside the MIN opcode without
-       * inspecting them, so what the Adreno's blender does with a scaled minimum is not
-       * readable from here at all.
-       *
-       * One is the identity under both readings, so every Min or Max that asks for One
-       * and One is served and is the only form anything real uses (it is how a
-       * maximum-blend is written). Anything else is refused with the field named,
-       * because the alternative is a picture that is right on one back end and wrong on
-       * the other, with no way to tell from the picture which.
-       */
-      for (unsigned half = 0; half < 2; half++) {
-         unsigned op = half ? rt->alpha_func : rt->rgb_func;
-         unsigned sf = half ? rt->alpha_src_factor : rt->rgb_src_factor;
-         unsigned df = half ? rt->alpha_dst_factor : rt->rgb_dst_factor;
-         unsigned msf = half ? b->source_alpha_blend_factor : b->source_rgb_blend_factor;
-         unsigned mdf = half ? b->destination_alpha_blend_factor
-                             : b->destination_rgb_blend_factor;
-
-         if ((op != PIPE_BLEND_MIN && op != PIPE_BLEND_MAX) ||
-             (sf == PIPE_BLENDFACTOR_ONE && df == PIPE_BLENDFACTOR_ONE))
-            continue;
-         say(why, why_size, "colour attachment %u's %sBlendOperation is %s and its "
-                            "factors are %s and %s: Metal's equation multiplies by the "
-                            "factors and then takes the minimum or maximum, GL ignores "
-                            "the factors for these two operations entirely, and the two "
-                            "readings differ unless both factors are "
-                            "MTLBlendFactorOne -- which is served, and is the only form "
-                            "a maximum-blend is written in", i,
-             half ? "alpha" : "rgb",
-             blend_operation_name(half ? b->alpha_blend_operation
-                                       : b->rgb_blend_operation),
-             blend_factor_name(msf), blend_factor_name(mdf));
-         return false;
-      }
-
-      /*
-       * A format with no alpha channel, and this is a FIX-UP rather than a refusal
-       * because both APIs agree on what it means: an attachment that stores no alpha
-       * reads as alpha = 1 on the destination side. Gallium has the conversion by name
-       * (util_blend_dst_alpha_to_one, src/util/blend.h: DST_ALPHA becomes ONE and
-       * INV_DST_ALPHA becomes ZERO) and it is applied here, where the format is known,
-       * rather than left to a driver that may or may not do it -- on a surface with no
-       * alpha the undisturbed factor reads whatever the hardware keeps in those bits,
-       * which on an RGBX surface is not 1 and not reliably 0 either.
-       */
-      if (pf && !util_format_has_alpha(pf->pipe)) {
-         rt->rgb_dst_factor =
-            util_blend_dst_alpha_to_one((enum pipe_blendfactor)rt->rgb_dst_factor);
-         rt->rgb_src_factor =
-            util_blend_dst_alpha_to_one((enum pipe_blendfactor)rt->rgb_src_factor);
-         rt->alpha_dst_factor =
-            util_blend_dst_alpha_to_one((enum pipe_blendfactor)rt->alpha_dst_factor);
-         rt->alpha_src_factor =
-            util_blend_dst_alpha_to_one((enum pipe_blendfactor)rt->alpha_src_factor);
-      }
-   }
-
-   /*
-    * Independent blending, which Gallium does not merely allow but REQUIRES to be
-    * declared: with independent_blend_enable clear, rt[0] governs every attachment and
-    * rt[1..] are not read at all. So a pipeline whose attachments differ needs the bit,
-    * and a screen without the capability has to be told no by name -- the alternative is
-    * the second attachment silently taking the first one's equation.
-    */
-   bool differ = false;
-   for (unsigned i = 1; i < shape->color_count; i++)
-      differ = differ || !rt_blend_equal(&out->rt[i], &out->rt[0]);
-   if (differ) {
-      bool enable = screen->caps.indep_blend_enable;
-      bool func = screen->caps.indep_blend_func;
-      if (!enable || !func) {
-         say(why, why_size, "this pipeline's %u colour attachments do not all ask for "
-                            "the same blend state, and %s reports %s: with independent "
-                            "blending off Gallium reads render target 0's state for "
-                            "every attachment, so the others would silently blend with "
-                            "the first one's equation", shape->color_count,
-             screen->get_name(screen),
-             !enable ? "no independent blend enable at all"
-                     : "independent enables but a single blend equation");
-         return false;
-      }
-      out->independent_blend_enable = 1;
-   }
-   return true;
-}
+#include "air_metal_blend.inc"
 
 struct rwa_render *
 rwa_render_create(struct rwa_device *device,
@@ -5377,7 +4741,6 @@ rwa_render_create_linked(struct rwa_device *device,
                          const struct rwa_render_shape *shape,
                          struct rwa_render_info *info, char *why, size_t why_size)
 {
-   RWA_LOCKED;
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
       return NULL;
@@ -5475,8 +4838,9 @@ rwa_render_create_linked(struct rwa_device *device,
          return NULL;
       }
       unsigned q = samples > 1 ? samples : 0;
-      if (!device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D,
-                                               q, q, PIPE_BIND_DEPTH_STENCIL)) {
+      bool supported;
+      { RWA_LOCKED; supported = device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D, q, q, PIPE_BIND_DEPTH_STENCIL); }
+      if (!supported) {
          char ms[48] = "";
          if (q)
             snprintf(ms, sizeof(ms), " of %u samples per pixel", q);
@@ -5495,6 +4859,8 @@ rwa_render_create_linked(struct rwa_device *device,
     * of why the measurement below this is the Adreno's and not this machine's.
     */
    for (unsigned i = 0; i < shape->color_count; i++) {
+      if (shape->color_format[i] == 0)
+         continue;
       const struct rwa_pixel_format *fmt = pixel_format(shape->color_format[i]);
       if (!fmt) {
          say(why, why_size, "colour attachment %u: pixel format %u is %s", i,
@@ -5512,9 +4878,9 @@ rwa_render_create_linked(struct rwa_device *device,
          return NULL;
       }
       unsigned q = samples > 1 ? samples : 0;
-      if (!device->screen->is_format_supported(device->screen, fmt->pipe,
-                                               PIPE_TEXTURE_2D, q, q,
-                                               PIPE_BIND_RENDER_TARGET)) {
+      bool supported;
+      { RWA_LOCKED; supported = device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D, q, q, PIPE_BIND_RENDER_TARGET); }
+      if (!supported) {
          char ms[48] = "";
          if (q)
             snprintf(ms, sizeof(ms), " of %u samples per pixel", q);
@@ -5620,26 +4986,21 @@ rwa_render_create_linked(struct rwa_device *device,
          say(why, why_size, "%zu bytes is not a vertex shader module", vertex_size);
          goto fail;
       }
-      struct rwa_vertex_cso_entry *vcso_cached =
-         rwa_vertex_cso_lookup(device, vertex_bitcode, vertex_size, vertex_entry);
-      if (vcso_cached) {
-         render->cached_vcso_entry = vcso_cached;
-         render->vs_cso = vcso_cached->vs_cso;
-         render->vinfo = vcso_cached->vinfo;
-         memcpy(render->vert_slots, vcso_cached->vert_slots, sizeof(render->vert_slots));
-         memcpy(render->vert_compare_sampler, vcso_cached->vert_compare_sampler,
-                sizeof(render->vert_compare_sampler));
-         const char *vn = render->vinfo.entry_point ? render->vinfo.entry_point
-                                                    : "the vertex shader";
-         if (vcso_cached->fetched_count &&
-             !build_vertex_state(&render->vinfo, shape, vn, device->screen, &render->vstate,
-                                 why, why_size))
-            goto fail;
-         unsigned vtex = 0, vsamp = 0;
-         count_resources(&render->vinfo, render->vert_slots, &out.vertex_buffers, &vtex, &vsamp);
-         render->generated_vertex = false;
-         out.generated_vertex_stage = 0;
-      } else {
+      struct rwa_vertex_cso_entry *vcso_cached;
+      {
+         RWA_LOCKED;
+         vcso_cached = rwa_vertex_cso_lookup(device, vertex_bitcode, vertex_size, vertex_entry);
+         if (vcso_cached) {
+            render->cached_vcso_entry = vcso_cached;
+            render->vs_cso = vcso_cached->vs_cso;
+            render->vinfo = vcso_cached->vinfo;
+            memcpy(render->vert_slots, vcso_cached->vert_slots, sizeof(render->vert_slots));
+            memcpy(render->vert_compare_sampler, vcso_cached->vert_compare_sampler,
+                   sizeof(render->vert_compare_sampler));
+            fetched = vcso_cached->fetched_count;
+         }
+      }
+      if (!vcso_cached) {
          struct air_constant_value *vfc;
          unsigned num_vfc =
             air_module_function_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);
@@ -5672,16 +5033,12 @@ rwa_render_create_linked(struct rwa_device *device,
                 fetched == 1 ? "" : "s");
             goto fail;
          }
-         if (fetched &&
-             !build_vertex_state(&render->vinfo, shape, vn, device->screen, &render->vstate,
-                                 why, why_size))
-            goto fail;
          slot_shapes(vs, render->vert_slots, render->vert_compare_sampler);
-         unsigned vtex = 0, vsamp = 0;
-         count_resources(&render->vinfo, render->vert_slots, &out.vertex_buffers, &vtex, &vsamp);
-         render->generated_vertex = false;
-         out.generated_vertex_stage = 0;
       }
+      unsigned vtex = 0, vsamp = 0;
+      count_resources(&render->vinfo, render->vert_slots, &out.vertex_buffers, &vtex, &vsamp);
+      render->generated_vertex = false;
+      out.generated_vertex_stage = 0;
    } else {
       /* A vertex descriptor with no vertex function is refused rather than ignored. The
        * generated stage draws this library's own quad out of this library's own buffer
@@ -5714,17 +5071,36 @@ rwa_render_create_linked(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
-   /* Compile both stages now. A failure here is a creation failure and says so; the
-    * stages are linked later, at the draw.
-    */
-   render->fragment_nir = fs;
-   render->fs_cso = make_stage_cso(device, fs, &render->finfo, NULL, why, why_size);
-   if (!render->fs_cso)
+   /* Prepare NIR lowering lock-free before acquiring rwa_lock for Gallium CSO creation. */
+   if (!lower_rgb2p_outputs(fs, shape, why, why_size)) {
+      if (render->generated_vertex) ralloc_free(vs);
       goto fail;
+   }
+   render->fragment_nir = fs;
+   nir_shader *fs_prep = prepare_stage_nir(device, fs, &render->finfo, NULL, why, why_size);
+   nir_shader *vs_prep = fs_prep && !render->vs_cso
+      ? prepare_stage_nir(device, vs, &render->vinfo, NULL, why, why_size) : NULL;
+   if (render->generated_vertex) ralloc_free(vs);
+   if (!fs_prep || (!render->vs_cso && !vs_prep)) {
+      ralloc_free(fs_prep); ralloc_free(vs_prep);
+      goto fail;
+   }
+   {
+   RWA_LOCKED;
+   if (fetched) {
+      const char *vn = render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader";
+      if (!build_vertex_state(&render->vinfo, shape, vn, device->screen, &render->vstate, why, why_size)) {
+         ralloc_free(fs_prep); ralloc_free(vs_prep);
+         goto fail;
+      }
+   }
+   render->fs_cso = create_stage_cso(device, fs_prep, MESA_SHADER_FRAGMENT, why, why_size);
+   if (!render->fs_cso) {
+      ralloc_free(vs_prep);
+      goto fail;
+   }
    if (!render->vs_cso) {
-      render->vs_cso = make_stage_cso(device, vs, &render->vinfo, NULL, why, why_size);
-      if (render->generated_vertex)
-         ralloc_free(vs);
+      render->vs_cso = create_stage_cso(device, vs_prep, MESA_SHADER_VERTEX, why, why_size);
       if (!render->vs_cso)
          goto fail;
       if (!render->generated_vertex && vertex_bitcode) {
@@ -5812,6 +5188,7 @@ rwa_render_create_linked(struct rwa_device *device,
       &(struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
+         .clip_plane_enable = BITFIELD_MASK(render->vinfo.clip_distances),
          .multisample = samples > 1, .line_width = 1.0f });
    /* The same state with the clip rectangle turned on. Scissor enable is part of this
     * state and not a call of its own in Gallium, and the rectangle itself is encoder
@@ -5821,6 +5198,7 @@ rwa_render_create_linked(struct rwa_device *device,
       &(struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
+         .clip_plane_enable = BITFIELD_MASK(render->vinfo.clip_distances),
          .multisample = samples > 1, .line_width = 1.0f, .scissor = 1 });
    if (!render->blend || !render->dsa || !render->rast || !render->rast_scissor) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
@@ -5865,15 +5243,12 @@ rwa_render_create_linked(struct rwa_device *device,
            &(struct pipe_vertex_element){
               .src_offset = 0, .src_stride = 16, .vertex_buffer_index = 0,
               .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT });
-   render->vbuf = pipe_buffer_create(device->screen, PIPE_BIND_VERTEX_BUFFER,
-                                     PIPE_USAGE_DEFAULT, sizeof(rwa_quad_verts));
+   render->vbuf = rwa_quad_vbuf_ref(device, rwa_quad_verts, sizeof(rwa_quad_verts));
    if (!render->velem || !render->vbuf) {
       say(why, why_size, "%s would not make the quad a draw covers the attachment with",
           rwa_device_name(device));
       goto fail;
    }
-   pipe_buffer_write(device->pipe, render->vbuf, 0, sizeof(rwa_quad_verts),
-                     rwa_quad_verts);
 
    /* What the layout became, for a driver that has to fill the stream slots and for a
     * caller that wants to compare the mapping with the shader's own interface rather
@@ -5914,6 +5289,7 @@ rwa_render_create_linked(struct rwa_device *device,
    if (info)
       *info = out;
    return render;
+   }
 
 fail:
    rwa_render_destroy(render);
@@ -6325,9 +5701,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
    unsigned w = 0, h = 0;
+   bool have_size = false;
    for (unsigned i = 0; i < draw->color_count; i++) {
       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
       char what[48];
+      if (render->shape.color_format[i] == 0 && !t)
+         continue;
       if (!t) {
          say(why, why_size, "colour attachment %u is not a texture", i);
          return -1;
@@ -6340,6 +5719,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                             "MTLTextureUsageRenderTarget", i, t->format_name);
          return -1;
       }
+      if (rgb2p_format(t->shape.pixel_format) && !t->rgb2p_pass_open) {
+         say(why, why_size, "RGB2P draw requires a begun pass");
+         return -1;
+      }
       if (t->shape.pixel_format != render->shape.color_format[i]) {
          say(why, why_size, "colour attachment %u is pixel format %u and the pipeline's "
                             "attachment %u is %u", i, t->shape.pixel_format, i,
@@ -6348,8 +5731,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
-      w = i == 0 ? tw : MIN2(w, tw);
-      h = i == 0 ? th : MIN2(h, th);
+      w = !have_size ? tw : MIN2(w, tw);
+      h = !have_size ? th : MIN2(h, th);
+      have_size = true;
    }
 
    /* The depth/stencil attachment, by the same checks and one more: it is the only
@@ -6379,8 +5763,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
-      w = draw->color_count == 0 ? tw : MIN2(w, tw);   /* a depth-only pass: its size */
-      h = draw->color_count == 0 ? th : MIN2(h, th);
+      w = !have_size ? tw : MIN2(w, tw);   /* a depth-only pass: its size */
+      h = !have_size ? th : MIN2(h, th);
+      have_size = true;
    }
 
 
@@ -6414,7 +5799,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       return -1;
    }
    void *fragment_cso = render->fs_cso;
-   if (fyuv.mask) {
+   if (fyuv.mask || fyuv.rgb2p) {
       if (!render->yuv_fs_cso || memcmp(&fyuv, &render->yuv, sizeof(fyuv)) != 0) {
          void *variant = make_stage_cso(device, render->fragment_nir, &render->finfo,
                                          &fyuv, why, why_size);
@@ -6443,6 +5828,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
    draw_phase_add(0, began);
    mark = draw_mark();
+   if (!rgb2p_prepare_bindings(&render->finfo, &draw->fragment, draw->fragment_buffer_table,
+                               draw->fragment_buffer_table_count, fname, why, why_size) ||
+       (!render->generated_vertex &&
+        !rgb2p_prepare_bindings(&render->vinfo, &draw->vertex, draw->vertex_buffer_table,
+                                draw->vertex_buffer_table_count, vname, why, why_size)))
+      return -1;
    struct pipe_surface surf[PIPE_MAX_COLOR_BUFS] = { 0 };
    struct pipe_surface zsurf = { 0 };
    /* pipe_framebuffer_state.samples is filled in although nothing here reads it: both
@@ -6455,6 +5846,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                         .nr_cbufs = draw->color_count,
                                         .samples = samples };
    for (unsigned i = 0; i < draw->color_count; i++) {
+      if (!draw->color[i])
+         continue;
       pipe_surface_init(pipe, &surf[i], draw->color[i]->res, draw->color[i]->first_level, 0);
       texture_written(draw->color[i]);
       surf[i].format = texture_format(draw->color[i]);
@@ -6525,10 +5918,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .maxy = (unsigned)CLAMP((float)(draw->scissor[1] + draw->scissor[3]), 0.0f, (float)h) });
    }
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
-    * behaviour with no MTLDepthStencilState set: no test and no write.
+    * behaviour with no MTLDepthStencilState set: no test and no write. A pass without a
+    * depth/stencil attachment also takes the zeroed one: Metal skips both tests there,
+    * while freedreno's batch_draw_tracking reads pfb->zsbuf.texture whenever the bound
+    * state enables either test (MapKit's snapshot service crashed on that NULL).
     */
    state_objects(device, render->blend,
-                 draw->depth_stencil ? draw->depth_stencil->cso : render->dsa,
+                 draw->depth_stencil && draw->depth ? draw->depth_stencil->cso : render->dsa,
                  draw->scissor != NULL ? render->rast_scissor : render->rast,
                  render->vs_cso, fragment_cso);
 
@@ -6608,13 +6004,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    int rc = -1;
-   if (bind_stage(device, MESA_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
+   if (bind_stage(device, MESA_SHADER_FRAGMENT, &render->finfo, render->frag_slots, render->frag_own_sampler,
                   render->frag_compare_sampler, &fyuv,
                   &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
                   fname, &fbound, why, why_size) != 0)
       goto unbind;
    if (!render->generated_vertex &&
-       bind_stage(device, MESA_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
+       bind_stage(device, MESA_SHADER_VERTEX, &render->vinfo, render->vert_slots, render->vert_own_sampler,
                   render->vert_compare_sampler, &vyuv,
                   &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                   &vbound, why, why_size) != 0)
@@ -6691,10 +6087,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    if (draw->resolve) {
       for (unsigned i = 0; i < draw->color_count; i++) {
          struct rwa_texture *into = draw->resolve[i];
-         struct pipe_resource *from = draw->color[i]->res;
 
-         if (!into)
+         if (!into || !draw->color[i])
             continue;
+         struct pipe_resource *from = draw->color[i]->res;
          /* CoreAnimation names a resolve texture on passes whose attachment is NOT
           * multisampled -- measured: 354 times in one 420 s run, all of them with
           * storeAction 2 on a one-sample target. The driver draws those straight into

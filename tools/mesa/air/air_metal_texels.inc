@@ -121,6 +121,10 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
       say(why, why_size, "no bytes to write into a texture");
       return -1;
    }
+   if (texture->chroma && rgb2p_format(texture->shape.pixel_format)) {
+      say(why, why_size, "combined RGB2P writes require both planes");
+      return -1;
+   }
    /* A depth or stencil texture is refused here and read through rwa_depth_read, and
     * the two go together on purpose: a texel of Depth32Float_Stencil8 holds two values
     * of two kinds, so a call whose only argument is "bytes" cannot say which of them
@@ -187,6 +191,10 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                                           row * util_format_get_nblocksy(texture->res->format,
                                                                          box.height));
    texture_written(texture);
+   if (texture->view)
+      state_invalidate_view(texture->device, texture->view);
+   if (texture->chroma && texture->chroma->view)
+      state_invalidate_view(texture->device, texture->chroma->view);
    return 0;
 }
 
@@ -202,6 +210,10 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
 
    if (!bytes) {
       say(why, why_size, "nowhere to read a texture into");
+      return -1;
+   }
+   if (texture->chroma && rgb2p_format(texture->shape.pixel_format)) {
+      say(why, why_size, "combined RGB2P reads require both planes");
       return -1;
    }
    if (format_is_depth_stencil(texture->res->format)) {
@@ -379,6 +391,9 @@ int
 rwa_texture_thumbnail(struct rwa_texture *texture, unsigned w, unsigned h, uint8_t *rgba)
 {
    RWA_LOCKED;
+   /* A combined YCbCr texture (rwa_texture_combine_yuv) is sampled through its luma plane. */
+   if (texture && texture->chroma && texture->storage_owner)
+      texture = texture->storage_owner;
    enum pipe_format format = texture ? texture_format(texture) : PIPE_FORMAT_NONE;
    unsigned level = 0;
    char why[64];

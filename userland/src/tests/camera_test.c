@@ -1,9 +1,18 @@
 /*
  * camera_test: the wide camera's frames as a program gets them (cam=5).
  *
- * usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]
+ * usage: camera_test native [OUTPUT]
+ *        camera_test focus [STEP] [FRAMES]
+ *        camera_test native-back [OUTPUT]
+ *        camera_test stream SENSOR [FRAMES LINES GAIN FLL]...
+ *        camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]
  *        camera_test cycle [FRAMES]
  *        camera_test noise [SENSOR|all]
+ *   native: captures one checked front mode 4 frame and optionally saves its RWFRAME1 header and RAW10 bytes.
+ *   native-back: captures one checked back mode 24 frame through the same capture/read checks.
+ *   stream: native frames of sensor 1 (back) or 2 (front) in one session; each group of four numbers asks
+ *   for an exposure (lines, the gain register, the frame's length in lines) and takes FRAMES frames with
+ *   it. The first failed capture ends the run and prints the kernel's capture status.
  *   raw: reads FRAMES frames (default 150) from the kernel's /dev/annibale-camera, with src/camera_isp.c's
  *   exposure (unless noae: the kernel's, boot-args cam_shutter and cam_gain) and white balance working
  *   on them, says what came and how fast, and leaves the last one as a picture for the host (xl
@@ -31,6 +40,96 @@
 #include <string.h>
 #include <unistd.h>
 #include "camera_isp.h"
+#include "camera_device_native.inc"
+
+static int
+native(uint32_t sensor, const char *output)
+{
+	struct annibale_camera_profile profile;
+	struct annibale_camera_capture capture;
+	int device = camera_native_open(sensor, &profile);
+	int result = 1;
+
+	if (device < 0) {
+		perror("camera_test: native open");
+		return 1;
+	}
+	size_t bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;
+	uint8_t *buffer = malloc(bytes);
+
+	if (buffer == NULL) {
+		perror("camera_test: native buffer");
+		close(device);
+		return 1;
+	}
+	ssize_t got = camera_native_frame(device, &profile, buffer, bytes, &capture);
+	int capture_error = errno;
+
+	printf("camera_test: native state=%u error=%u flags=%#x buf=%#x top=%#x rx=%#x path=%#x "
+	    "consumed=%#x fifo=%u reset=%#x wm=%#x\n", capture.state, capture.error, capture.flags,
+	    capture.buf_done, capture.top_irq, capture.rx_irq, capture.path_irq, capture.consumed_addr,
+	    capture.fifo_count, capture.reset_status, capture.wm_cfg);
+	if (got < 0) {
+		errno = capture_error;
+		perror("camera_test: native capture");
+		goto done;
+	}
+	const struct annibale_camera_frame *frame = (const void *)buffer;
+	const uint8_t *raw_bytes = buffer + frame->header_bytes;
+	size_t raw_len = (size_t)profile.stride * profile.height;
+	size_t n_chunks = raw_len / 256, odd_total = 0, odd_nz = 0, even_total = 0, even_nz = 0;
+	struct isp_stats stats;
+
+	for (size_t ci = 0; ci < n_chunks; ci++) {
+		const uint8_t *chunk = raw_bytes + ci * 256;
+		bool any_nz = false;
+		for (size_t b = 0; b < 256; b++) {
+			if (chunk[b] != 0) {
+				any_nz = true;
+				break;
+			}
+		}
+		/* Page-aligned DMA starts at dma_address[8]==0, so even ci maps to addr[8]==0 and odd ci to addr[8]==1. */
+		if ((ci & 1u) == 0) {
+			even_total++;
+			if (any_nz) {
+				even_nz++;
+			}
+		} else {
+			odd_total++;
+			if (any_nz) {
+				odd_nz++;
+			}
+		}
+	}
+	isp_measure(NULL, frame, raw_bytes, &stats);
+	printf("camera_test: native frame=%llu time=%llu %ux%u stride=%u bayer=%u bytes=%zd "
+	    "R=%.1f G=%.1f B=%.1f above black chunks256=%zu addr_bit8_0=%zu/%zu addr_bit8_1=%zu/%zu\n",
+	    frame->sequence, frame->time, frame->width, frame->height,
+	    frame->stride, frame->bayer, got, stats.mean[0], stats.mean[1], stats.mean[2],
+	    n_chunks, even_nz, even_total, odd_nz, odd_total);
+	if (output != NULL) {
+		FILE *file = fopen(output, "wb");
+
+		if (file == NULL) {
+			perror("camera_test: native output");
+			goto done;
+		}
+		size_t written = fwrite(buffer, 1, bytes, file);
+		int closed = fclose(file);
+
+		if (written != bytes || closed != 0) {
+			fprintf(stderr, "camera_test: native output wrote %zu of %zu bytes, close=%d\n", written, bytes, closed);
+			goto done;
+		}
+		printf("camera_test: native saved %zu bytes to %s\n", bytes, output);
+	}
+	result = 0;
+done:
+	free(buffer);
+	close(device);
+	return result;
+}
 
 static double
 ms_since(uint64_t then)
@@ -52,6 +151,65 @@ ticks_ms(uint64_t ticks)
 		mach_timebase_info(&tb);
 	}
 	return (double)ticks * tb.numer / tb.denom / 1e6;
+}
+
+static int
+stream(uint32_t sensor, int count, char **groups)
+{
+	struct annibale_camera_profile profile;
+	struct annibale_camera_capture capture;
+	int device = camera_native_open(sensor, &profile);
+	int result = 0;
+
+	if (device < 0) {
+		perror("camera_test: stream open");
+		return 1;
+	}
+	size_t bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;
+	uint8_t *buffer = malloc(bytes);
+
+	if (buffer == NULL) {
+		perror("camera_test: stream buffer");
+		close(device);
+		return 1;
+	}
+	for (int i = 0; i + 3 < count && result == 0; i += 4) {
+		int frames = atoi(groups[i]), got = 0;
+		struct annibale_camera_command c = { .command = ANNIBALE_CAMERA_EXPOSURE, .a = (uint32_t)atoi(groups[i + 1]),
+			.b = (uint32_t)atoi(groups[i + 2]), .c = (uint32_t)atoi(groups[i + 3]) };
+		double slowest = 0;
+
+		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+			printf("camera_test: stream: exposure %u lines, gain %u, frame %u refused: %s\n", c.a, c.b, c.c, strerror(errno));
+			result = 1;
+			break;
+		}
+		uint64_t start = mach_absolute_time();
+
+		for (; got < frames; got++) {
+			uint64_t asked = mach_absolute_time();
+
+			if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
+				printf("camera_test: stream: lines %u gain %u frame %u: frame %d of %d failed: %s; state=%u error=%u "
+				    "flags=%#x buf=%#x top=%#x rx=%#x path=%#x consumed=%#x fifo=%u reset=%#x wm=%#x\n", c.a, c.b, c.c,
+				    got + 1, frames, strerror(errno), capture.state, capture.error, capture.flags, capture.buf_done,
+				    capture.top_irq, capture.rx_irq, capture.path_irq, capture.consumed_addr, capture.fifo_count,
+				    capture.reset_status, capture.wm_cfg);
+				result = 1;
+				break;
+			}
+			double took = ms_since(asked);
+
+			slowest = took > slowest ? took : slowest;
+		}
+		double total = ms_since(start);
+
+		printf("camera_test: stream: lines %u gain %u frame %u: %d of %d frames in %.0f ms (%.1f a second, the slowest "
+		    "%.0f ms)\n", c.a, c.b, c.c, got, frames, total, got > 0 ? got * 1000.0 / total : 0.0, slowest);
+	}
+	free(buffer);
+	close(device);
+	return result;
 }
 
 static const char *const sensor_names[4] = { "macro", "wide", "front", "ultra-wide" };
@@ -409,10 +567,85 @@ raw(int frames, bool ae, bool awb, bool keep_raw, bool full, int sensor)
 	return 0;
 }
 
+/*
+ * camera_test focus [STEP] [FRAMES]: the back lens from 16 up to 768 and back down by STEP (16), FRAMES (4)
+ * frames at each position, exposure and white balance settled first and then held. One line per frame:
+ * the direction, the position asked for, the one the frame reports, its sequence, and the sharpness and
+ * level of the middle (isp_sharpness over 0.3..0.7, the stream's window without one from CMCapture).
+ */
+static int
+focus_sweep(int step, int frames)
+{
+	struct annibale_camera_profile profile;
+	struct annibale_camera_capture capture;
+	struct isp isp;
+	struct isp_stats s;
+	int device = camera_native_open(1u, &profile), result = 1;
+
+	if (device < 0) {
+		perror("camera_test: focus open");
+		return 1;
+	}
+	size_t bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;
+	uint8_t *buffer = malloc(bytes);
+	const struct annibale_camera_frame *f = (const void *)buffer;
+
+	isp_init(&isp);
+	for (int i = 0; i < 60; i++) {
+		struct annibale_camera_command c;
+
+		if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
+			perror("camera_test: focus: a frame while exposure settles");
+			goto done;
+		}
+		isp_measure(&isp, f, buffer + f->header_bytes, &s);
+		isp_awb(&isp, &s);
+		if (isp_ae(&isp, f, &s, &c) && write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+			perror("camera_test: focus: exposure");
+		}
+	}
+	printf("camera_test: focus: exposure %u lines, gain %u (%u is 1x)\n", f->exposure_lines, f->gain, f->gain_unity);
+	for (int down = 0; down < 2; down++) {
+		for (int pos = down ? 768 : 16; down ? pos >= 16 : pos <= 768; pos += down ? -step : step) {
+			struct annibale_camera_command c = { .command = ANNIBALE_CAMERA_FOCUS, .a = (uint32_t)pos };
+
+			if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+				perror("camera_test: focus: the lens");
+				goto done;
+			}
+			for (int n = 0; n < frames; n++) {
+				float level, sharpness;
+
+				if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
+					perror("camera_test: focus: a frame");
+					goto done;
+				}
+				sharpness = isp_sharpness(f, buffer + f->header_bytes, 0.3f, 0.3f, 0.7f, 0.7f, &level);
+				printf("camera_test: focus %s %d frame %d reports %d seq %llu sharpness %.4f level %.1f\n", down ? "down" : "up",
+				    pos, n, f->focus == ANNIBALE_CAMERA_NO_FOCUS ? -1 : (int)f->focus, f->sequence, sharpness, level);
+			}
+		}
+	}
+	result = 0;
+done:
+	free(buffer);
+	close(device);
+	return result;
+}
+
 int
 main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if ((argc == 2 || argc == 3) && strcmp(argv[1], "native") == 0) {
+		return native(2u, argc == 3 ? argv[2] : NULL);
+	}
+	if ((argc == 2 || argc == 3) && strcmp(argv[1], "native-back") == 0) {
+		return native(1u, argc == 3 ? argv[2] : NULL);
+	}
+	if (argc >= 3 && strcmp(argv[1], "stream") == 0) {
+		return stream((uint32_t)atoi(argv[2]), argc - 3, argv + 3);
+	}
 	if (argc >= 2 && strcmp(argv[1], "raw") == 0) {
 		bool ae = true, awb = true, keep_raw = false, full = false;
 		int sensor = -1;
@@ -442,9 +675,12 @@ main(int argc, char **argv)
 	if (argc >= 2 && strcmp(argv[1], "noise") == 0) {
 		return noise(argc >= 3 ? argv[2] : "all");
 	}
+	if (argc >= 2 && strcmp(argv[1], "focus") == 0) {
+		return focus_sweep(argc >= 3 ? atoi(argv[2]) : 16, argc >= 4 ? atoi(argv[3]) : 4);
+	}
 	if (argc >= 2 && strcmp(argv[1], "cycle") == 0) {
 		return cycle(argc >= 3 ? atoi(argv[2]) : 30);
 	}
-	fprintf(stderr, "usage: camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n");
+	fprintf(stderr, "usage: camera_test native [OUTPUT]\n       camera_test native-back [OUTPUT]\n       camera_test focus [STEP] [FRAMES]\n       camera_test stream SENSOR [FRAMES LINES GAIN FLL]...\n       camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n");
 	return 2;
 }

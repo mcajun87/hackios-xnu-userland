@@ -97,6 +97,45 @@ struct annibale_memory_request {
 
 struct rwa_buffer *rwa_buffer_from_memory(struct rwa_device *device, void *bytes, size_t size,
                                           char *why, size_t why_size);
+struct rwa_buffer *rwa_buffer_from_surface(struct rwa_device *device, int surface_id, size_t size,
+                                           char *why, size_t why_size);
+
+static struct rwa_buffer *
+buffer_import_handle(struct rwa_device *device, const struct winsys_handle *whandle,
+                     size_t size, bool close_kms_on_fail, const char *what, char *why,
+                     size_t why_size)
+{
+   struct pipe_resource templ = {
+      .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .usage = PIPE_USAGE_STAGING,
+      .bind = PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_INDEX_BUFFER |
+              PIPE_BIND_SHARED,
+      .width0 = (unsigned)size, .height0 = 1, .depth0 = 1, .array_size = 1,
+   };
+   struct rwa_buffer *buffer = calloc(1, sizeof(*buffer));
+
+   if (buffer)
+      buffer->res = device->screen->resource_from_handle(device->screen, &templ,
+                                                         (struct winsys_handle *)whandle,
+                                                         PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+   if (buffer && buffer->res)
+      buffer->map = pipe_buffer_map(device->pipe, buffer->res, PIPE_MAP_READ | PIPE_MAP_WRITE,
+                                    &buffer->xfer);
+   if (!buffer || !buffer->map) {
+      say(why, why_size, "%s over %zu bytes could not be %s", what, size,
+          buffer && buffer->res ? "mapped" : "imported");
+      if (buffer && buffer->res)
+         pipe_resource_reference(&buffer->res, NULL);   /* the import closes the handle */
+      else if (close_kms_on_fail) {
+         struct { uint32_t handle, pad; } close = { whandle->handle, 0 };
+         drmIoctl(-1, _IOW('d', 0x09, close), &close);  /* DRM_IOCTL_GEM_CLOSE */
+      }
+      free(buffer);
+      return NULL;
+   }
+   buffer->device = device;
+   buffer->size = size;
+   return buffer;
+}
 
 struct rwa_buffer *
 rwa_buffer_from_memory(struct rwa_device *device, void *bytes, size_t size, char *why,
@@ -104,15 +143,8 @@ rwa_buffer_from_memory(struct rwa_device *device, void *bytes, size_t size, char
 {
    RWA_LOCKED;
    struct annibale_memory_request request = { (uint64_t)(uintptr_t)bytes, size, 0, 0 };
-   struct pipe_resource templ = {
-      .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .usage = PIPE_USAGE_STAGING,
-      .bind = PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_INDEX_BUFFER |
-              PIPE_BIND_SHARED,
-      .width0 = (unsigned)size, .height0 = 1, .depth0 = 1, .array_size = 1,
-   };
    struct winsys_handle whandle = { .type = WINSYS_HANDLE_TYPE_KMS, .stride = (unsigned)size,
                                     .size = size };
-   struct rwa_buffer *buffer;
 
    if (!device || device->software || !device->screen->resource_from_handle) {
       say(why, why_size, "this device imports no memory");
@@ -140,28 +172,36 @@ rwa_buffer_from_memory(struct rwa_device *device, void *bytes, size_t size, char
       return NULL;
    }
    whandle.handle = request.handle;
-   buffer = calloc(1, sizeof(*buffer));
-   if (buffer)
-      buffer->res = device->screen->resource_from_handle(device->screen, &templ, &whandle,
-                                                         PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
-   if (buffer && buffer->res)
-      buffer->map = pipe_buffer_map(device->pipe, buffer->res, PIPE_MAP_READ | PIPE_MAP_WRITE,
-                                    &buffer->xfer);
-   if (!buffer || !buffer->map) {
-      struct { uint32_t handle, pad; } close = { request.handle, 0 };
+   char what[64];
+   snprintf(what, sizeof(what), "buffer %u at %p", request.handle, bytes);
+   return buffer_import_handle(device, &whandle, size, true, what, why, why_size);
+}
 
-      say(why, why_size, "buffer %u over %zu bytes at %p could not be %s", request.handle, size,
-          bytes, buffer && buffer->res ? "mapped" : "imported");
-      if (buffer && buffer->res)
-         pipe_resource_reference(&buffer->res, NULL);   /* the import closes the handle */
-      else
-         drmIoctl(-1, _IOW('d', 0x09, close), &close);  /* DRM_IOCTL_GEM_CLOSE */
-      free(buffer);
+struct rwa_buffer *
+rwa_buffer_from_surface(struct rwa_device *device, int surface_id, size_t size, char *why,
+                        size_t why_size)
+{
+   RWA_LOCKED;
+   if (!device || device->software || !device->screen->resource_from_handle) {
+      say(why, why_size, "this device imports no memory");
       return NULL;
    }
-   buffer->device = device;
-   buffer->size = size;
-   return buffer;
+   if (surface_id <= 0) {
+      say(why, why_size, "IOSurface %d is not shareable", surface_id);
+      return NULL;
+   }
+   if (size == 0 || size > UINT32_MAX) {
+      say(why, why_size, "IOSurface %d size %zu is outside Gallium buffer bounds",
+          surface_id, size);
+      return NULL;
+   }
+   const struct winsys_handle whandle = {
+      .type = WINSYS_HANDLE_TYPE_FD, .handle = (unsigned)surface_id,
+      .stride = (unsigned)size, .size = size,
+   };
+   char what[64];
+   snprintf(what, sizeof(what), "IOSurface %d", surface_id);
+   return buffer_import_handle(device, &whandle, size, false, what, why, why_size);
 }
 
 /* Where the texture's rows lie in the buffer, or NULL when they do not fit in it. */
@@ -215,11 +255,22 @@ static int
 buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_size)
 {
    const char *bytes = buffer_texture_bytes(backing, why, why_size);
+   size_t span = (size_t)backing->row_bytes * backing->texture->res->height0;
+   struct pipe_context *pipe = backing->texture->device->pipe;
+   struct pipe_transfer *transfer = NULL;
    uint64_t h;
 
    if (!bytes)
       return -1;
-   h = rows_hash(bytes, (size_t)backing->row_bytes * backing->texture->res->height0);
+   /* The rows are read through the buffer's persistent mapping, which does not wait for the
+    * GPU, and a command buffer still running may be writing them as a buffer: in Metal the
+    * texture and the buffer are one memory. A read mapping of the range waits for those
+    * writes first. Deep Fusion's second photograph of kernel-12377-lens2-w29 came out dark
+    * green from rows uploaded before its previous command buffer had written them. */
+   if (backing->source->res &&
+       pipe_buffer_map_range(pipe, backing->source->res, backing->offset, span, PIPE_MAP_READ, &transfer))
+      pipe_buffer_unmap(pipe, transfer);
+   h = rows_hash(bytes, span);
    if (backing->hashed && backing->hash == h) {
       upload_count.unchanged++;
       return 0;
@@ -228,7 +279,7 @@ buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_
                          why_size) != 0)
       return -1;
    upload_count.uploads++;
-   backing->written = false;   /* the texture now holds the buffer's bytes */
+   buffer_texture_clear_written(backing->texture->device, backing);   /* the texture now holds the buffer's bytes */
    backing->hashed = true;
    backing->hash = h;
    return 0;
@@ -265,7 +316,7 @@ buffer_texture_download(struct rwa_buffer_texture *backing, char *why, size_t wh
              backing->texture->res->height0, backing->texture->format_name, backing->row_bytes,
              backing->offset, (void *)backing->source, backing->source->mirror, nonzero, span);
    }
-   backing->written = false;
+   buffer_texture_clear_written(backing->texture->device, backing);
    return 0;
 }
 
@@ -363,6 +414,7 @@ rwa_texture_from_buffer(struct rwa_device *device, const struct rwa_texture_shap
    backing->next = device->buffer_textures;
    device->buffer_textures = backing;
    texture->backing = backing;
+   __atomic_fetch_add(&device->buffer_textures_count, 1u, __ATOMIC_RELEASE);
 
    buffer_mirror_pull(source);
    if (buffer_texture_upload(backing, why, why_size) != 0) {
@@ -441,6 +493,7 @@ rwa_texture_view(struct rwa_texture *texture, unsigned mtl_format, unsigned firs
    view->shader_read = texture->shader_read;
    view->shader_write = texture->shader_write;
    view->view_format = fmt->pipe;
+   view->swizzled = texture->swizzled;
    view->swizzle_r = texture->swizzle_r;
    view->swizzle_g = texture->swizzle_g;
    view->swizzle_b = texture->swizzle_b;
@@ -453,6 +506,7 @@ rwa_texture_set_swizzle(struct rwa_texture *texture, uint8_t r, uint8_t g, uint8
 {
    if (!texture)
       return;
+   texture->swizzled = true;
    texture->swizzle_r = r;
    texture->swizzle_g = g;
    texture->swizzle_b = b;
@@ -484,6 +538,8 @@ buffer_textures_forget(struct rwa_buffer *buffer)
       *at = backing->next;
       if (backing->texture)
          backing->texture->backing = NULL;
+      buffer_texture_clear_written(buffer->device, backing);
+      __atomic_fetch_sub(&buffer->device->buffer_textures_count, 1u, __ATOMIC_RELEASE);
       free(backing);
    }
 }
@@ -491,7 +547,11 @@ buffer_textures_forget(struct rwa_buffer *buffer)
 void
 rwa_buffer_textures_refresh(struct rwa_device *device)
 {
+   if (!device || __atomic_load_n(&device->buffer_textures_count, __ATOMIC_ACQUIRE) == 0)
+      return;
    RWA_LOCKED;
+   if (__atomic_load_n(&device->buffer_textures_count, __ATOMIC_RELAXED) == 0)
+      return;
    for (struct rwa_buffer_texture *b = device->buffer_textures; b; b = b->next)
       if (b->source)
          buffer_mirror_pull(b->source);
@@ -524,7 +584,11 @@ rwa_buffer_textures_refresh(struct rwa_device *device)
 void
 rwa_buffer_textures_writeback(struct rwa_device *device)
 {
+   if (!device || __atomic_load_n(&device->written_buffer_textures, __ATOMIC_ACQUIRE) == 0)
+      return;
    RWA_LOCKED;
+   if (__atomic_load_n(&device->written_buffer_textures, __ATOMIC_RELAXED) == 0)
+      return;
    for (struct rwa_buffer_texture *b = device->buffer_textures; b; b = b->next) {
       char why[256] = { 0 };
 
@@ -538,13 +602,17 @@ texture_ensure_sampler_view(struct rwa_device *device, struct pipe_context *pipe
                             struct rwa_texture *t, unsigned index,
                             char *why, size_t why_size)
 {
+   bool rgb2p = rgb2p_format(t->shape.pixel_format) && t->chroma;
+   if (rgb2p && !rgb2p_prepare_sample(t, why, why_size)) return false;
    if (t->view)
       return true;
    struct pipe_sampler_view tmpl = { 0 };
-   u_sampler_view_default_template(&tmpl, t->res, texture_format(t));
+   struct pipe_resource *sampled = rgb2p ? t->rgb2p_sample : t->res;
+   enum pipe_format format = rgb2p ? sampled->format : texture_format(t);
+   u_sampler_view_default_template(&tmpl, sampled, format);
    tmpl.u.tex.first_level = t->first_level;
    tmpl.u.tex.last_level = t->first_level + texture_levels(t) - 1;
-   if (t->swizzle_r || t->swizzle_g || t->swizzle_b || t->swizzle_a) {
+   if (t->swizzled) {
       unsigned swz[6] = { PIPE_SWIZZLE_0, PIPE_SWIZZLE_1, PIPE_SWIZZLE_X,
                           PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W };
       tmpl.swizzle_r = t->swizzle_r < 6 ? swz[t->swizzle_r] : PIPE_SWIZZLE_0;
@@ -552,7 +620,7 @@ texture_ensure_sampler_view(struct rwa_device *device, struct pipe_context *pipe
       tmpl.swizzle_b = t->swizzle_b < 6 ? swz[t->swizzle_b] : PIPE_SWIZZLE_0;
       tmpl.swizzle_a = t->swizzle_a < 6 ? swz[t->swizzle_a] : PIPE_SWIZZLE_0;
    }
-   t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
+   t->view = pipe->create_sampler_view(pipe, sampled, &tmpl);
    if (!t->view) {
       say(why, why_size, "%s would not make a sampler view of the %s bound at "
                          "texture %u", rwa_device_name(device), t->format_name, index);
@@ -574,6 +642,8 @@ rwa_texture_destroy(struct rwa_texture *texture)
          at = &(*at)->next;
       if (*at) {
          *at = texture->backing->next;
+         buffer_texture_clear_written(texture->device, texture->backing);
+         __atomic_fetch_sub(&texture->device->buffer_textures_count, 1u, __ATOMIC_RELEASE);
          free(texture->backing);
       }
       texture->backing = NULL;
@@ -583,6 +653,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
    /* Released, not destroyed: a draw may have left the view bound (air_metal_state.inc),
     * and the context's reference then keeps it until it is unbound. */
    pipe_sampler_view_release_ptr(&texture->view);
+   pipe_resource_reference(&texture->rgb2p_sample, NULL);
    pipe_resource_reference(&texture->res, NULL);
    struct rwa_texture *owner = texture->storage_owner;
    struct rwa_texture *chroma = texture->chroma;

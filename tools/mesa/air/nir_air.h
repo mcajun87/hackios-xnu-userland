@@ -24,6 +24,7 @@ extern "C" {
 
 typedef struct nir_shader nir_shader;
 typedef struct nir_shader_compiler_options nir_shader_compiler_options;
+struct rwa_compute_reflection;
 
 /* -- the .metallib container ---------------------------------------------- */
 
@@ -45,6 +46,9 @@ bool air_metallib_parse(void *mem_ctx, const void *data, size_t size,
 const char *air_metallib_type_name(int type);
 
 /* -- what the translated shader expects of the runtime ---------------------- */
+
+/* the constant buffers freedreno gives ir3 (freedreno_screen.c, max_const_buffers) */
+#define AIR_UBO_SLOTS 16
 
 enum air_resource_kind {
    AIR_RESOURCE_CONSTANT_BUFFER,    /* UBO at .index */
@@ -116,6 +120,16 @@ struct air_resource {
                       * EXCEPT for an argument-buffer member, where it is the
                       * index this frontend allocated: see argbuf_set below */
    unsigned size;    /* air.buffer_size when given, else 0 */
+   unsigned slot;    /* a constant buffer's Gallium slot and NIR block: .index, or its rank
+                      * among the shader's constant buffers when an index is past the
+                      * sixteen freedreno gives ir3 (air_entry.inc) */
+   /* Constant buffers past the sixteen are packed into one bound window at the last
+    * slot: the shader reads slot 15 at win_base + its own offset, and the runtime
+    * copies each folded buffer's bytes there at bind time. A folded buffer without
+    * air.buffer_size cannot be copied and keeps its index, reading zeros as before.
+    */
+   bool const_win;
+   unsigned win_base;
    bool read, write;
    unsigned param;   /* the entry point's parameter; ~0u for an inline sampler */
    const char *name; /* air.arg_name */
@@ -270,6 +284,9 @@ struct air_shader_info {
    const char *entry_point;
    unsigned num_resources;
    struct air_resource *resources;
+   /* Bytes of the folded constant window (air_resource.const_win): bound once at the
+    * last UBO slot when constant buffers outnumber the sixteen ir3 takes. */
+   unsigned const_win_size;
    unsigned num_varyings;     /* vertex outputs or fragment inputs */
    struct air_varying *varyings;
 
@@ -340,6 +357,18 @@ struct air_shader_info {
     * divide, which freedreno has no partial threadgroups for.
     */
    bool group_free;
+
+   /* A vertex function's clip distances (`air.clip_distance`, an array of float): how many.
+    * The render state enables that many clip planes. */
+   unsigned clip_distances;
+
+   /* Complete API argument metadata, retained independently of translation's
+    * active resource list. An unsupported declaration records its reason here
+    * so that a pipeline can still be used without requesting reflection.
+    */
+   struct rwa_compute_reflection *reflection;
+   const char *reflection_error;
+   unsigned imageblock_data_size; /* explicit compute imageblock texel byte size, or 0 */
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
@@ -383,6 +412,41 @@ struct air_linked_function {
    unsigned output;
 };
 
+/* GraphSPI inputs refer to Metal binding slots. A buffer address is constant memory;
+ * dereference applies the callee's air.stitching_info copy/load helpers. */
+enum air_stitch_input_kind {
+   AIR_STITCH_TEXTURE,
+   AIR_STITCH_SAMPLER,
+   AIR_STITCH_BUFFER_ADDRESS,
+   AIR_STITCH_THREAD_POSITION,
+};
+struct air_stitch_input {
+   unsigned kind;
+   unsigned binding;
+   uint64_t byte_offset;
+   unsigned dereference;
+};
+/* A kernel graph has output UINT_MAX. An EarlyReturnNode has no bitcode/function,
+ * one argument naming its boolean condition, and no value for later nodes to read.
+ * The existing linked-function layout remains unchanged. Arrays are read only
+ * during creation; the returned compute owns all translated state. */
+struct air_stitched_kernel {
+   struct air_linked_function graph;
+   unsigned num_inputs;
+   const struct air_stitch_input *inputs;
+};
+/*
+ * One part of a -dispatchThreads: whose threadgroup size does not divide the grid, as
+ * Metal's partial threadgroups run it on a GPU that has none: the grid is cut into at most
+ * eight dispatches of whole threadgroups each (the groups that fit in every dimension, and
+ * those of the rest), and each is translated with where its groups sit in the grid. Counts
+ * per dimension: the first threadgroup's position in the grid, the threadgroup size the
+ * application asked for, and the grid's threads and threadgroups (the last ones partial).
+ */
+struct air_grid_split {
+   unsigned base_group[3], nominal[3], grid_threads[3], grid_groups[3];
+};
+
 struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
@@ -391,15 +455,19 @@ struct air_to_nir_options {
     * that calls it: argument i read from device buffer 0 at byte 16*i, the
     * return value written to device buffer 1 at offset 0, one thread. Metal's
     * own way of using these functions is to stitch them into a caller at
-    * pipeline time (air.stitching_info in their metadata), which this frontend
-    * does not implement; the wrapper exists so that a library function's body
-    * can be run and compared at all. A shader produced this way is not an
+    * pipeline time. The wrapper measures a library function independently of
+    * its callers; production linked functions and GraphSPI kernels use the
+    * graph interfaces below. A shader produced this way is not an
     * entry point of the corpus and is counted separately.
     */
    bool library_wrapper;
 
    const struct air_linked_function *linked;
    unsigned num_linked;
+   const struct air_stitched_kernel *kernel;
+   unsigned imageblock_width;
+   unsigned imageblock_height;
+   const struct air_grid_split *split;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

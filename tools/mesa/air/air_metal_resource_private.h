@@ -6,6 +6,7 @@
 struct rwa_bound_state {
    struct pipe_framebuffer_state fb;
    bool fb_set, viewport_set, stencil_set, scissor_set;
+   bool views_dirty[2];
    struct pipe_viewport_state viewport;
    struct pipe_stencil_ref stencil;
    struct pipe_scissor_state scissor;
@@ -16,7 +17,7 @@ struct rwa_bound_state {
 };
 
 struct rwa_yuv_key {
-   unsigned mask, full_range, bt709;
+   unsigned mask, full_range, bt709, bt2020, p010, rgb2p;
    uint8_t uv_slot[RWA_MAX_TEXTURES];
 };
 
@@ -41,6 +42,7 @@ struct rwa_device {
     * sampler, but softpipe dereferences the state of every unit a shader touches.
     */
    void *default_sampler;
+   struct pipe_resource *null_ssbo, *null_ubo, *quad_vbuf;
 
    /* Whether this is the rasterizer in plain C rather than the Adreno. Kept because one
     * refusal has to name it: a software screen HAS a resource_from_handle, and it is the
@@ -78,7 +80,11 @@ struct rwa_device {
     * has to happen again before every batch of work that reads them.
     */
    struct rwa_buffer_texture *buffer_textures;
+   /* Atomic counts so refresh and writeback fast-paths skip rwa_lock when empty/unwritten. */
+   unsigned written_buffer_textures, buffer_textures_count;
 
+   void *rgb2p_csos[4][3];
+   uint64_t submit_seq;
    struct rwa_bound_state bound;
 };
 
@@ -177,9 +183,12 @@ struct rwa_texture {
    /* Views retain the original texture that owns buffer writeback state. */
    struct rwa_texture *storage_owner;
    struct rwa_texture *chroma;
-   bool yuv_full_range, yuv_bt709;
+   bool yuv_full_range, yuv_bt709, yuv_bt2020;
+   bool rgb2p_pass_open, rgb2p_sampled_once, imported;
+   uint64_t write_seq, rgb2p_plane_seq, rgb2p_submit_seq;
    struct rwa_device *device;
    struct pipe_resource *res;
+   struct pipe_resource *rgb2p_sample;
    struct pipe_sampler_view *view;  /* made when a dispatch first samples it, then kept */
    struct rwa_texture_shape shape;
    const char *format_name;         /* the MTLPixelFormat, spelled out */
@@ -203,9 +212,19 @@ struct rwa_texture {
     * made its own resource. Read through texture_levels(). */
    unsigned first_level, num_levels;
 
-   /* Channel swizzle for sampler views (0 = default/identity). */
+   /* Channel swizzle for sampler views (applied when swizzled is true). */
+   bool swizzled;
    uint8_t swizzle_r, swizzle_g, swizzle_b, swizzle_a;
 };
+
+static inline void
+buffer_texture_clear_written(struct rwa_device *device, struct rwa_buffer_texture *backing)
+{
+   if (backing && backing->written) {
+      backing->written = false;
+      __atomic_fetch_sub(&device->written_buffer_textures, 1u, __ATOMIC_RELEASE);
+   }
+}
 
 /* Writes through a view update the original texture's buffer writeback record.
  * storage_owner always names the original texture, including for nested views. */
@@ -214,10 +233,15 @@ texture_written(struct rwa_texture *t)
 {
    if (!t)
       return;
+   if (rgb2p_format(t->shape.pixel_format) && t->chroma)
+      return; /* The pass stores and marks the actual planes at its end. */
    if (t->storage_owner)
       t = t->storage_owner;
-   if (t->backing)
+   t->write_seq++;
+   if (t->backing && !t->backing->written) {
       t->backing->written = true;
+      __atomic_fetch_add(&t->device->written_buffer_textures, 1u, __ATOMIC_RELEASE);
+   }
 }
 
 /*
