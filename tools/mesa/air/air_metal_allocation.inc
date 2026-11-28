@@ -541,6 +541,9 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       return texture;
    }
 
+   texture->res_templ = templ;
+   texture->has_res_templ = true;
+   texture->purgeable_state = RWA_PURGEABLE_NON_VOLATILE;
    texture->res = device->screen->resource_create(device->screen, &templ);
    if (!texture->res) {
       say(why, why_size, "the GPU driver would not allocate a %ux%ux%u %s of %s. After a few "
@@ -557,7 +560,6 @@ struct rwa_texture *
 rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
                    char *why, size_t why_size)
 {
-   RWA_LOCKED;
    return texture_of_shape(device, shape, NULL, why, why_size);
 }
 
@@ -566,7 +568,6 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
                          int surface_id, unsigned offset, unsigned row_bytes, char *why,
                          size_t why_size)
 {
-   RWA_LOCKED;
    /*
     * A surface ID of zero is not a surface. IOSurfaceGetID answers 0 for one that was
     * never made shareable, and the kernel's table has nothing at 0 either, so this would

@@ -169,6 +169,7 @@ cp obj/input26-service root/bin/
 cp com.annibale.input26.plist root/LaunchDaemons/
 echo "Darwin on annibale: image built $(date '+%Y-%m-%d %H:%M')" > root/etc/motd
 python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for i in range(300000)))" > root/share/pattern.bin
+[ -f ../out/av-test-4s.mp4 ] && cp ../out/av-test-4s.mp4 root/share/av-test-4s.mp4
 
 for d in $EXTRA_SHARE; do
 	[ -d "$d" ] || { echo "build.sh: EXTRA_SHARE: $d is not a directory"; exit 1; }
@@ -178,7 +179,7 @@ done
 if [ -d $IOS/rootfs/usr/lib ]; then
 	for t in hello_dyn svc_test svcprobe surf_test drawable_test anntouch annsh annsig framewatch lsprobe mg_test \
 		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props \
-		shm_test apfs_mmap_test vol_ls snap_test font_test metal_test net_test store_test \
+		shm_test apfs_mmap_test dpw_test fhw_test vol_ls snap_test font_test metal_test net_test store_test \
 		battery_test keychain_test attn_test wifipw_test a80211_test sound_test torch_test camera_test camera_avtest \
 		record_test video_decode_test video_player_test video_combined_test; do
 		[ -f obj/$t ] && cp obj/$t root/bin/
