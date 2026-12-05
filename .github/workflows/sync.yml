@@ -20,43 +20,66 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branch:
-          - main
-          - k90-port
-          - release/v0.1.0
+        include:
+          - branch: main
+            merge_args: ""
+          - branch: release/v0.1.0
+            merge_args: ""
+          - branch: k90-port
+            merge_args: "-X theirs"
+          - branch: codex/release-v0.1.3
+            merge_args: "-X theirs"
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.branch }}
+          ref: main
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Merge and push
         env:
           UPSTREAM: https://github.com/iola1999/hackios-xnu-userland.git
           BRANCH: ${{ matrix.branch }}
+          MERGE_ARGS: ${{ matrix.merge_args }}
         run: |
           set -uo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "$UPSTREAM" 2>/dev/null || git remote set-url upstream "$UPSTREAM"
-          if ! git fetch --quiet upstream "+refs/heads/$BRANCH:refs/remotes/upstream/$BRANCH"; then
-            echo "::error::fetch upstream/$BRANCH failed"
+          for i in 1 2 3 4 5; do
+            if git fetch --quiet --no-tags upstream "+refs/heads/$BRANCH:refs/remotes/upstream/$BRANCH"; then
+              break
+            fi
+            echo "fetch upstream failed (try $i), waiting"
+            sleep 10
+            if [ "$i" = 5 ]; then
+              echo "::error::fetch upstream/$BRANCH failed"
+              exit 1
+            fi
+          done
+          if ! git fetch --quiet origin "+refs/heads/*:refs/remotes/origin/*"; then
+            echo "::error::fetch origin failed"
             exit 1
           fi
+          if git rev-parse --verify -q "refs/remotes/origin/$BRANCH" >/dev/null; then
+            git checkout --quiet -B "$BRANCH" "refs/remotes/origin/$BRANCH"
+          else
+            echo "branch $BRANCH missing on origin, creating it from upstream"
+            git checkout --quiet -B "$BRANCH" "refs/remotes/upstream/$BRANCH"
+          fi
           before=$(git rev-parse HEAD)
-          if ! git merge --no-edit "refs/remotes/upstream/$BRANCH"; then
-            echo "::error::merge conflict, nothing pushed"
+          if ! git merge --no-edit ${MERGE_ARGS:-} "refs/remotes/upstream/$BRANCH"; then
+            echo "::error::merge conflict on $BRANCH, nothing pushed"
             git status --short | grep -E '^(UU|AA|DU|UD|AU|UA)' || true
             git merge --abort 2>/dev/null || true
             exit 1
           fi
           after=$(git rev-parse HEAD)
-          if [ "$before" = "$after" ]; then
+          if [ "$before" = "$after" ] && git rev-parse --verify -q "refs/remotes/origin/$BRANCH" >/dev/null; then
             echo "already contains upstream/$BRANCH"
             exit 0
           fi
           if ! git push --quiet origin "HEAD:refs/heads/$BRANCH"; then
-            echo "::error::push failed"
+            echo "::error::push failed on $BRANCH"
             exit 1
           fi
           echo "pushed $(git rev-parse --short HEAD) to $BRANCH"
