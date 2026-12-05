@@ -142,6 +142,9 @@ def build_harness_source() -> str:
         extract_function(state_inc, r"static void\nstate_texture_gone\("),
         extract_function(state_inc, r"static void\nstate_forget\("),
         extract_function(argbuf_inc, r"static struct rwa_argbuf_encoding \*\nargbuf_find\("),
+        extract_between(argbuf_inc, r"#define RWA_MAX_ARGBUF_SLOTS ", r"\n"),
+        extract_function(argbuf_inc, r"static struct rwa_argbuf_slot \*\nargbuf_slot_find\("),
+        extract_function(argbuf_inc, r"static struct rwa_argbuf_slot \*\nargbuf_slot_for\("),
         extract_function(argbuf_inc, r"static struct rwa_argbuf_encoding \*\nargbuf_encoding_for\("),
         extract_function(argbuf_inc, r"static struct rwa_argbuf_encoding \*\nargbuf_begin_member\("),
         extract_function(argbuf_inc, r"int\nrwa_argbuf_encode_buffer\("),
@@ -248,6 +251,7 @@ typedef struct {
 struct air_resource { char *name; char *type_name; };
 struct air_varying { char *name; };
 struct air_vertex_attribute { char *name; char *type_name; char *function_constant; };
+struct rwa_compute_reflection;
 struct air_shader_info {
    const char *entry_point;
    void *notes;
@@ -259,6 +263,8 @@ struct air_shader_info {
    struct air_vertex_attribute *vertex_attributes;
    unsigned num_vertex_attributes;
    unsigned clip_distances;
+   struct rwa_compute_reflection *reflection;
+   const char *reflection_error;
 };
 struct rwa_slot { int dummy; };
 struct rwa_vertex_state {
@@ -396,6 +402,12 @@ static void ralloc_free(void *p) { free(p); }
 static char *ralloc_strdup(void *ctx, const char *s) { (void)ctx; return s ? strdup(s) : NULL; }
 static void *ralloc_array_fn(size_t sz, size_t n) { return calloc(n ? n : 1, sz); }
 #define ralloc_array(ctx, type, n) ((type *)ralloc_array_fn(sizeof(type), (n)))
+/* the harness's vertex functions carry no reflection, so the cache entry has none to copy */
+static struct rwa_compute_reflection *air_reflection_clone(void *ctx, const struct rwa_compute_reflection *src) {
+   (void)ctx;
+   assert(src == NULL);
+   return NULL;
+}
 
 static void pipe_resource_reference(struct pipe_resource **dst, struct pipe_resource *src) {
    struct pipe_resource *old = *dst;

@@ -756,8 +756,6 @@ stream_stop(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
 
-	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
-	    (unsigned long long)s->out[0].delivered);
 	pthread_mutex_lock(&s->lock);
 	s->state = CAM_STREAM_STOPPED;
 	for (int i = 0; i < OUTPUTS; i++) {
@@ -769,6 +767,8 @@ stream_stop(CMBaseObjectRef o)
 		s->worker_started = false;
 	}
 	pthread_mutex_lock(&s->lock);
+	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
+	    (unsigned long long)s->out[0].delivered);
 	if (s->flash_lit && s->torch >= 0) {
 		uint32_t dark = 0;
 

@@ -1,6 +1,9 @@
 /* Exposure/AF/tuning helpers and capture worker loop, included into camera_device_stream.inc. */
 #include "camera_pdaf.inc"
 
+#define M2_AE_TRACE_TRIGGER     "/private/var/tmp/m2-camtrace"
+#define M2_AE_TRACE_FRAMES      600u
+
 /*
  * The scene's light as the cameras' tuning measures it (Qualcomm's lux index, higher is darker): about
  * 46 a doubling of exposure times gain, 197 at a 33 ms exposure and 1x -- the black level's ranges in
@@ -383,6 +386,8 @@ worker(void *context)
 	uint32_t pace_frames = 0, skipped = 0, last_sequence = 0;
 	/* the shutter's window: a photograph asked for arms the frames' spacing one line a frame */
 	unsigned pace_armed = 0, wanted = 0;
+	unsigned ae_trace_left = 0;
+	int ae_trace_torch = -1;
 
 	mach_timebase_info(&tb);
 	isp_init(&isp);
@@ -400,6 +405,13 @@ worker(void *context)
 		say("stream: the photographs' ExifOrientation fixed at %d (the rigging's)", s->exif_mode);
 	} else if (s->exif_mode < 0) {
 		say("stream: the photographs' ExifOrientation from the device orientation (the rigging's)");
+	}
+	/* M2's measurement: the trigger path there at all arms the stream's trace, as the rigging's
+	 * switches do. A capture worker runs as mobile and cannot remove a root-made entry under the
+	 * sticky /private/var/tmp, so the rig creates and removes it around a round instead. */
+	if (access(M2_AE_TRACE_TRIGGER, F_OK) == 0) {
+		ae_trace_left = M2_AE_TRACE_FRAMES;
+		ae_trace_torch = open("/dev/annibale-torch", O_RDONLY);
 	}
 	while (s->state == CAM_STREAM_ACTIVE) {
 		uint64_t asked = mach_absolute_time();
@@ -482,6 +494,23 @@ worker(void *context)
 			(void)write(device, &c, sizeof(c));
 		}
 		mark[2] = mach_absolute_time();
+		if (ae_trace_left > 0) {
+			uint32_t torch = 0;
+			int torch_level = -1;
+
+			if (ae_trace_torch >= 0 && read(ae_trace_torch, &torch, sizeof(torch)) == (ssize_t)sizeof(torch)) {
+				torch_level = (int)torch;
+			}
+			say("m2ae: seq=%llu up=%.3f lines=%u gain=%u fll=%u key=%.2f meanG=%.2f bright=%.2f "
+			    "ae_wait=%u asked_lines=%u asked_gain=%u asked_fll=%u torch=%d",
+			    f->sequence, (double)f->time * tb.numer / tb.denom / 1e9, f->exposure_lines, f->gain,
+			    f->frame_lines, st.key, st.mean[1], st.bright, isp.ae_wait, isp.asked_lines, isp.asked_gain,
+			    isp.asked_frame_lines, torch_level);
+			if (--ae_trace_left == 0 && ae_trace_torch >= 0) {
+				close(ae_trace_torch);
+				ae_trace_torch = -1;
+			}
+		}
 		bool af_now, af_locked;
 		float af_win[4];
 		pthread_mutex_lock(&s->lock);
@@ -648,6 +677,9 @@ worker(void *context)
 	}
 	free(buffer);
 	isp_destroy(&isp);
+	if (ae_trace_torch >= 0) {
+		close(ae_trace_torch);
+	}
 	close(device);
 	pthread_mutex_lock(&s->lock);
 	if (s->flash_lit && s->torch >= 0) {

@@ -34,6 +34,14 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const struct air_shad
  * the colour side and refuses to read back an attachment nothing stored to.
  */
 static bool
+is_frag_depth_store_deref(const nir_deref_instr *d)
+{
+   return d && d->deref_type == nir_deref_type_var &&
+          d->var->data.mode == nir_var_shader_out &&
+          d->var->data.location == FRAG_RESULT_DEPTH;
+}
+
+static bool
 fragment_writes_depth(nir_shader *fs)
 {
    nir_foreach_function_impl(impl, fs) {
@@ -45,8 +53,7 @@ fragment_writes_depth(nir_shader *fs)
             if (in->intrinsic != nir_intrinsic_store_deref)
                continue;
             nir_deref_instr *d = nir_src_as_deref(in->src[0]);
-            if (d && d->deref_type == nir_deref_type_var &&
-                d->var->data.location == FRAG_RESULT_DEPTH)
+            if (is_frag_depth_store_deref(d))
                return true;
          }
       }
@@ -73,8 +80,7 @@ drop_frag_depth_stores(nir_shader *fs)
             if (in->intrinsic != nir_intrinsic_store_deref)
                continue;
             nir_deref_instr *d = nir_src_as_deref(in->src[0]);
-            if (d && d->deref_type == nir_deref_type_var &&
-                d->var->data.location == FRAG_RESULT_DEPTH) {
+            if (is_frag_depth_store_deref(d)) {
                nir_instr_remove(instr);
                dropped = true;
             }
@@ -1092,4 +1098,36 @@ rwa_render_destroy(struct rwa_render *render)
 
    ralloc_free(render->mem_ctx);
    free(render);
+}
+
+int
+rwa_render_get_reflection(struct rwa_render *render,
+                          struct rwa_render_reflection *out,
+                          char *why, size_t why_size)
+{
+   if (out)
+      memset(out, 0, sizeof(*out));
+   if (!render || !out) {
+      say(why, why_size, "render reflection requires a pipeline and an output pointer");
+      return -1;
+   }
+   if (!render->generated_vertex) {
+      if (!render->vinfo.reflection) {
+         say(why, why_size, "%s", render->vinfo.reflection_error ?
+                                  render->vinfo.reflection_error :
+                                  "vertex shader reflection is unavailable");
+         return -1;
+      }
+      out->vertex = render->vinfo.reflection;
+   }
+   if (render->finfo.entry_point) {
+      if (!render->finfo.reflection) {
+         say(why, why_size, "%s", render->finfo.reflection_error ?
+                                  render->finfo.reflection_error :
+                                  "fragment shader reflection is unavailable");
+         return -1;
+      }
+      out->fragment = render->finfo.reflection;
+   }
+   return 0;
 }

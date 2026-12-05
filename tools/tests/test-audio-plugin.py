@@ -222,6 +222,100 @@ int main(int argc, char **argv) {
         assert(ioctl_vol_calls == 5 && last_vol_below == 384 && last_vol_muted == 1);
         assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vol_out, 0, NULL, sizeof(full), &full) == 0);
         assert(ioctl_vol_calls == 6 && last_vol_below == 0 && last_vol_muted == 0);
+    } else if (!strcmp(argv[1], "actuator_physical_device")) {
+        /* The actuator is the physical device "Actuator" that VirtualAudio wraps (Device_Actuator_Aspen);
+         * the UID "VirtualAudioDevice_Actuator" belongs to VirtualAudio's own haptics VAD. */
+        AudioObjectPropertyAddress uidd = { kAudioPlugInPropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, 0 };
+        CFStringRef want_uid = CFSTR("Actuator");
+        AudioObjectID dev_id = 0;
+        UInt32 size = sizeof(dev_id);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_PLUGIN, 1, &uidd, sizeof(want_uid), &want_uid, sizeof(dev_id), &size, &dev_id) == 0);
+        assert(size == sizeof(dev_id) && dev_id == OBJECT_ACTUATOR);
+        want_uid = CFSTR("VirtualAudioDevice_Actuator");
+        dev_id = 99;
+        size = sizeof(dev_id);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_PLUGIN, 1, &uidd, sizeof(want_uid), &want_uid, sizeof(dev_id), &size, &dev_id) == 0);
+        assert(size == sizeof(dev_id) && dev_id == 0);
+        AudioObjectPropertyAddress uid_addr = { kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, 0 };
+        CFStringRef uid = NULL;
+        size = sizeof(uid);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_ACTUATOR, 1, &uid_addr, 0, NULL, sizeof(uid), &size, &uid) == 0);
+        assert(uid != NULL && CFEqual(uid, CFSTR("Actuator")));
+        CFRelease(uid);
+
+        /* no VAD properties on the physical device or its stream: the ports are VirtualAudio's */
+        const UInt32 vad_selectors[] = { 'dacp', 'ptyp', 'cust' };
+        for (size_t i = 0; i < sizeof(vad_selectors) / sizeof(vad_selectors[0]); i++) {
+            AudioObjectPropertyAddress a = { vad_selectors[i], kAudioObjectPropertyScopeGlobal, 0 };
+            assert(!(*plugin)->HasProperty(plugin, OBJECT_ACTUATOR, 1, &a));
+            assert(!(*plugin)->HasProperty(plugin, OBJECT_ACTUATOR_OUTPUT, 1, &a));
+        }
+        /* initialize() starts no thread and announces nothing */
+        assert(prop_note_count == 0);
+
+        /* 'ssrc' / 'ssc#' (Global, Output, Input) and 'mute' / 'vold' (Output) */
+        AudioObjectPropertyAddress ssrc_in = { kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeInput, 0 };
+        UInt32 src = 0;
+        size = sizeof(src);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_ACTUATOR, 1, &ssrc_in, 0, NULL, sizeof(src), &size, &src) == 0);
+        assert(size == sizeof(UInt32) && src == PORT_TYPE_ACTUATOR);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_ACTUATOR, 1, &ssrc_in, 0, NULL, sizeof(src), &src) == 0);
+
+        AudioObjectPropertyAddress mute_out = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress vold_out = { kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 0 };
+        UInt32 mval = 99;
+        Float32 dval = -1.0f;
+        size = sizeof(mval);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_ACTUATOR, 1, &mute_out, 0, NULL, sizeof(mval), &size, &mval) == 0 && mval == 0);
+        size = sizeof(dval);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_ACTUATOR, 1, &vold_out, 0, NULL, sizeof(dval), &size, &dval) == 0 && dval == 0.0f);
+
+        /* HAL device properties queried by audiomxd on OBJECT_ACTUATOR */
+        const struct { UInt32 sel; UInt32 expect; } u32_props[] = {
+            { kAudioDevicePropertyClockAlgorithm, kAudioDeviceClockAlgorithmRaw },
+            { kAudioDevicePropertyClockIsStable, 1 },
+            { PROP_DEVICE_SISO, 0 },
+            { PROP_DEVICE_EXSM, 0 },
+            { PROP_DEVICE_DRTE, 0 },
+            { PROP_DEVICE_AUTO, 0 },
+        };
+        for (size_t i = 0; i < sizeof(u32_props) / sizeof(u32_props[0]); i++) {
+            AudioObjectPropertyAddress a = { u32_props[i].sel, kAudioObjectPropertyScopeGlobal, 0 };
+            UInt32 v = 0xdeadbeefu;
+            size = sizeof(v);
+            assert((*plugin)->GetPropertyData(plugin, OBJECT_ACTUATOR, 1, &a, 0, NULL, sizeof(v), &size, &v) == 0);
+            assert(size == sizeof(UInt32) && v == u32_props[i].expect);
+        }
+        AudioObjectPropertyAddress accs = { PROP_DEVICE_ACCS, kAudioObjectPropertyScopeGlobal, 0 };
+        CFArrayRef accs_arr = NULL;
+        size = sizeof(accs_arr);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_ACTUATOR, 1, &accs, 0, NULL, sizeof(accs_arr), &size, &accs_arr) == 0);
+        assert(size == sizeof(accs_arr) && accs_arr != NULL && CFGetTypeID(accs_arr) == CFArrayGetTypeID());
+        CFRelease(accs_arr);
+    } else if (!strcmp(argv[1], "actuator_one_channel")) {
+        /* the actuator's stream is stereo; the kernel gets the louder channel of each buffer, mono */
+        const int16_t left[6] = { -32768, -2000, -1, 0, 101, 1234 }, right_loud[12] = { 0, 30000, 0, -400, 0, 0, 0, 0, 0, 0, 0, 0 };
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(device_writes == 1 && last_bytes == sizeof(left) && !memcmp(last_samples, left, sizeof(left)));
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)right_loud, NULL) == 0);
+        const int16_t right[6] = { 30000, -400, 0, 0, 0, 0 };
+        assert(device_writes == 2 && last_bytes == sizeof(right) && !memcmp(last_samples, right, sizeof(right)));
+        /* 'vold' scales what is written; 'mute' writes nothing */
+        AudioObjectPropertyAddress vold_out = { kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress mute_out = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
+        Float32 half_db = -6.0206f;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_ACTUATOR, 1, &vold_out, 0, NULL, sizeof(half_db), &half_db) == 0);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)right_loud, NULL) == 0);
+        const int16_t *scaled = (const int16_t *)(const void *)last_samples;
+        assert(device_writes == 3 && scaled[0] == 15000 && scaled[1] == -200);
+        UInt32 muted = 1;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_ACTUATOR, 1, &mute_out, 0, NULL, sizeof(muted), &muted) == 0);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(device_writes == 3);
     } else return 2;
     stop(OBJECT_SPEAKER);
     puts("audio plugin case passed");
@@ -246,7 +340,7 @@ class AudioPluginTest(unittest.TestCase):
     def test_production_interface(self):
         cases = ('pcm_format', 'write_full', 'write_error', 'short_write', 'unaligned_short_write',
                  'missing_device', 'clock_restart', 'shared_clock', 'speaker_statistics',
-                 'volume_scope_and_notify')
+                 'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel')
         for case in cases:
             with self.subTest(case=case):
                 result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=5)

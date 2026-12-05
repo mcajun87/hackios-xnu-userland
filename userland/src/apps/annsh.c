@@ -45,6 +45,9 @@
  *                              in one 119-byte "oem sh" line, the mv need not -- it runs after
  *                              the binary pushes and so may be staged through the inbox)
  *   mkdir [-p] PATH            mkdir(2), with -p each missing parent too
+ *   untar ARCHIVE DIR          unpack a ustar archive of files and directories into DIR (mkdir -p),
+ *                              then remove ARCHIVE, also after a failure (annsh_untar.inc;
+ *                              tools/k90auto/push-tree.py)
  *   chmod MODE PATH            chmod(2), MODE in octal
  *   bg PROGRAM [ARG...]        posix_spawnp without waiting; prints "bg pid=PID" and reaps on exit
  * Anything else is a program: posix_spawnp with stdout and stderr read back, killed after
@@ -742,6 +745,8 @@ do_ls(const char *path)
 	return 0;
 }
 
+#include "annsh_untar.inc"
+
 /*
  * "maps PID": the files mapped into a process, one line per run of regions from the same file,
  * for telling whether an inserted library is in it. The iOS SDK has no libproc.h; the layout is
@@ -926,30 +931,20 @@ run(char *text)
 	}
 	if (strcmp(argv[0], "mkdir") == 0 && (argc == 2 || (argc == 3 && strcmp(argv[1], "-p") == 0))) {
 		const char *path = argv[argc - 1];
-		if (argc == 3) {
-			char partial[1024];
-			for (const char *p = path + 1; ; p++) {
-				if (*p != '/' && *p != '\0')
-					continue;
-				if (p - path >= (long)sizeof(partial) - 1)
-					break;
-				memcpy(partial, path, p - path);
-				partial[p - path] = '\0';
-				if (partial[0] != '\0' && mkdir(partial, 0755) != 0 && errno != EEXIST) {
-					out("mkdir %s: %s", partial, strerror(errno));
-					return 1;
-				}
-				if (*p == '\0')
-					return 0;
-			}
-			out("mkdir: %s: path too long", path);
-			return 1;
-		}
+		if (argc == 3)
+			return make_dirs(path);
 		if (mkdir(path, 0755) != 0 && errno != EEXIST) {
 			out("mkdir %s: %s", path, strerror(errno));
 			return 1;
 		}
 		return 0;
+	}
+	if (strcmp(argv[0], "untar") == 0) {
+		if (argc != 3) {
+			out("untar: usage: untar ARCHIVE DIR");
+			return 2;
+		}
+		return do_untar(argv[1], argv[2]);
 	}
 	if (strcmp(argv[0], "chmod") == 0 && argc == 3) {
 		if (chmod(argv[2], (mode_t)strtol(argv[1], NULL, 8)) != 0) {

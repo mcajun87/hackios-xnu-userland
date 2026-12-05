@@ -62,6 +62,7 @@ if [ -n "$FLASHBOOT_ONLY" ]; then
 	mkdir -p "$boot_tree/root"/{sbin,annibale,dev,flash,Cryptexes/OS,Cryptexes/App}
 	$CC -Ilibmini $LD -o "$boot_tree/root/sbin/launchd" src/boot/stage0.c "$boot_tree/mini.o" "$boot_tree/start.o"
 	sign_adhoc "$boot_tree/root/sbin/launchd"
+	python3 mkbbfw.py $IOS/rootfs "$boot_tree/root"   # the baseband firmware directory ABM looks for under /private/preboot
 	python3 ../tools/apfs/mkapfs.py -z -o flashboot.apfs "Boot=$boot_tree/root"
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh flashboot.apfs "Boot=$boot_tree/root"
 	exit 0
@@ -339,6 +340,7 @@ PYINPUT
 	done >> root/etc/var.skel
 	printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> root/etc/var.skel
 	cat var.skel.extra >> root/etc/var.skel
+	python3 mkbbfw.py --prefs root/etc   # the image file the var.skel.extra line copies to _wireless's ByHost preferences
 
 	python3 - "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist" <<'PY'
 import pathlib, plistlib, sys
@@ -497,6 +499,7 @@ if [ -n "$FLASHBOOT" ] && [ -f "$CACHE/$DSC" ]; then
 	mkdir -p flashboot/sbin flashboot/annibale flashboot/dev flashboot/flash flashboot/Cryptexes/OS flashboot/Cryptexes/App
 	cp obj/stage0 flashboot/sbin/launchd
 	sign_adhoc flashboot/sbin/launchd
+	python3 mkbbfw.py $IOS/rootfs flashboot
 
 	if [ "$CRYPTEXES" != flash ]; then
 		if [ -d $IOS/cryptex ]; then cp -al $IOS/cryptex flashboot.os; else mkdir -p flashboot.os; fi

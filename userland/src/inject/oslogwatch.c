@@ -9,6 +9,15 @@
  * log out. package.py inserts this library into the programs OSLOG names and sets OSLOG_LINES from
  * its own OSLOG_LINES; with OSLOG_MATCH ("WORD|WORD...") only messages containing one of the words
  * are forwarded, for a chatty process such as SpringBoard.
+ *
+ * A message is matched and forwarded as "[SUBSYSTEM:CATEGORY] TEXT", as os_log_copy_decorated_message
+ * shows it, so a word of OSLOG_MATCH can name a category: CommCenter's "boot.ctrl" and "boot.mod",
+ * or "bbu", the category libBasebandManager gives BBUpdater's lines. ABM registers BBUpdater's global
+ * log sink itself (23G90 libBasebandManager 0x2a26b386c, os_log_create("com.apple.telephony.abm",
+ * "bbu")) and logs each line at default level as "%s" of "KIND:LINE", KIND in decimal: 3 for a boot
+ * stage's feedback, 1 << category for the lines BBUpdater's -l and -v arguments let through. The %s
+ * has no {public}, so these lines read as <private> unless the privacy byte below is set. CommCenter
+ * says about 1300 messages a second while it starts (s2l), so it needs OSLOG_MATCH.
  */
 #include <os/log.h>
 #include <stdatomic.h>
@@ -23,6 +32,7 @@ typedef struct os_log_message_s *os_log_message_t;
 typedef void (^os_log_hook_t)(os_log_type_t type, os_log_message_t message);
 extern os_log_hook_t os_log_set_hook(os_log_type_t level, os_log_hook_t hook);
 extern char *os_log_copy_message_string(os_log_message_t message);
+extern char *os_log_copy_decorated_message(os_log_type_t type, os_log_message_t message);
 
 #ifndef OSLOG_LINES
 #define OSLOG_LINES 4000
@@ -89,20 +99,13 @@ wanted(const char *text)
 #endif
 }
 
+/* TEXT under TAG as one kernel log line, within the OSLOG_LINES budget; TEXT is changed and freed. */
 static void
-forward(os_log_type_t type, os_log_message_t message)
+emit(const char *tag, char *text)
 {
-	char line[256], *text;
-	unsigned n;
+	char line[256];
+	unsigned n = atomic_fetch_add(&said, 1);
 
-	text = os_log_copy_message_string(message);
-	if (text == NULL)
-		return;
-	if (!wanted(text)) {
-		free(text);
-		return;
-	}
-	n = atomic_fetch_add(&said, 1);
 	if (n >= OSLOG_LINES) {
 		if (n == OSLOG_LINES)
 			say("oslog: line limit reached, later messages are not forwarded");
@@ -114,9 +117,52 @@ forward(os_log_type_t type, os_log_message_t message)
 		if (*c == '\n' || *c == '\r')
 			*c = ' ';
 	}
-	snprintf(line, sizeof(line), "oslog %s: %s", type_name(type), text);
+	snprintf(line, sizeof(line), "%s: %s", tag, text);
 	free(text);
 	say(line);
+}
+
+/*
+ * TEXT with the message's "[SUBSYSTEM:CATEGORY]" in front, or TEXT alone when it has neither; TEXT is
+ * freed. os_log_copy_decorated_message writes "...NAME[PID:THREAD][SUBSYSTEM:CATEGORY] TEXT\n"
+ * (libsystem_trace 0x1a954bbc8): the bracket after the thread is the one wanted.
+ */
+static char *
+tagged(os_log_type_t type, os_log_message_t message, char *text)
+{
+	char *decorated = os_log_copy_decorated_message(type, message), *result = text;
+	size_t n, t = strlen(text);
+
+	if (decorated == NULL)
+		return text;
+	n = strlen(decorated);
+	if (n >= t + 2 && decorated[n - 1] == '\n' && strncmp(decorated + n - t - 1, text, t) == 0) {
+		decorated[n - t - 2] = '\0';                   /* the space before TEXT */
+		char *at = strstr(decorated, "][");
+		if (at != NULL && asprintf(&result, "%s %s", at + 1, text) < 0)
+			result = text;
+	}
+	free(decorated);
+	if (result != text)
+		free(text);
+	return result;
+}
+
+static void
+forward(os_log_type_t type, os_log_message_t message)
+{
+	char tag[16], *text;
+
+	text = os_log_copy_message_string(message);
+	if (text == NULL)
+		return;
+	text = tagged(type, message, text);
+	if (!wanted(text)) {
+		free(text);
+		return;
+	}
+	snprintf(tag, sizeof(tag), "oslog %s", type_name(type));
+	emit(tag, text);
 }
 
 static void
@@ -144,11 +190,15 @@ unlock_private_log(void)
 	say("oslog: trace privacy byte set; private payloads serialize");
 }
 
+#ifndef OSLOG_LEVEL
+#define OSLOG_LEVEL OS_LOG_TYPE_DEFAULT	/* compile with -DOSLOG_LEVEL=OS_LOG_TYPE_DEBUG for DEBUG coverage */
+#endif
+
 __attribute__((constructor)) static void
 oslog_start(void)
 {
 	unlock_private_log();
-	previous = os_log_set_hook(OS_LOG_TYPE_DEFAULT, ^(os_log_type_t type, os_log_message_t message) {
+	previous = os_log_set_hook(OSLOG_LEVEL, ^(os_log_type_t type, os_log_message_t message) {
 		if (previous != NULL)
 			previous(type, message);
 		forward(type, message);

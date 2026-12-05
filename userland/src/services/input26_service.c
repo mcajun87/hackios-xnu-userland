@@ -77,7 +77,7 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define HID_USAGE_CONSUMER_CONTROL      0x01
 #define HID_PAGE_APPLE_VENDOR           0xff00  /* kHIDPage_AppleVendor */
 #define HID_USAGE_APPLE_ALS             0x0004  /* kHIDUsage_AppleVendor_AmbientLightSensor */
-#define HID_USAGE_APPLE_PROXIMITY       0x0005  /* kHIDUsage_AppleVendor_ProximitySensor */
+#define HID_USAGE_APPLE_PROXIMITY       0x0008  /* 23G90 backboardd proximity service usage */
 #define HID_EVENT_TYPE_ALS              12      /* kIOHIDEventTypeAmbientLightSensor */
 #define HID_EVENT_TYPE_PROXIMITY        14      /* kIOHIDEventTypeProximity */
 #define HID_USAGE_POWER                 0x30    /* the lock button */
@@ -324,6 +324,17 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
     CFRelease(page_number);
     CFRelease(usage_number);
     CFRelease(zero);
+    if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_PROXIMITY) {
+        /* The 23G90 discrete proximity wrapper requires the top sensor (Placement = 1). */
+        CFNumberRef top = number(1);
+        if (!top) {
+            CFRelease(properties);
+            free(made);
+            return NULL;
+        }
+        CFDictionarySetValue(properties, CFSTR("Placement"), top);
+        CFRelease(top);
+    }
     service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
     if (service == NULL) {
         say("input26: registration failed for %s\n", product);
@@ -352,7 +363,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
     return make_service_ext(client, product, page, usage, display, true);
 }
 
-/* touch_lat=1 samples at most 128 dispatched touch records. CPU values are
+/* touch_lat=1 samples at most 8192 dispatched touch records. CPU values are
  * cumulative times of this input thread, not HID callbacks or backboardd.
  * Query wall times are measured separately; CPU deltas still include portions
  * of the adjacent queries. The next sample reports the previous logging cost. */
@@ -440,7 +451,7 @@ send_touch(IOHIDServiceClientRef screen, const struct annibale_touch *t, uint64_
 	bool any = false;
     struct touch_timing timing, *sample = NULL;
 
-    if (touch_latency && latency_samples < 128) {
+    if (touch_latency && latency_samples < 8192) {
         latency_samples++;
         sample = &timing;
         touch_cpu_snapshot(&sample->cpu[0]);
@@ -653,7 +664,7 @@ input_run(void)
         uint64_t began = mach_absolute_time();
         latency_thread = mach_thread_self();
         uint64_t ended = mach_absolute_time();
-        say("tl: init thread_self_us %llu sample_limit 128\n", micros(ended - began));
+        say("tl: init thread_self_us %llu sample_limit 8192\n", micros(ended - began));
     }
     sleep(3);                       /* allow the HID event server to start */
     client = IOHIDEventSystemClientCreateWithType(NULL, HID_CLIENT_SIMPLE, NULL);

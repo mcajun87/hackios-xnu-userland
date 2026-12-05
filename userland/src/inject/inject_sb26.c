@@ -249,6 +249,53 @@ sb26_reset_idle_timer(const char *reason)
     CFRelease(cf_reason);
 }
 
+/*
+ * backboardd keeps the Apple logo overlay until SpringBoard reports that it finished launching:
+ * UISystemShellApplication calls -[FBSystemShell readyForInteraction] after the first CoreAnimation
+ * commit that follows UIApplicationDidFinishLaunchingNotification, FBSystemShell goes to state 2
+ * and tells backboardd, and backboardd dismisses the overlay. The lock screen is presented well
+ * before that, and its idle timer (6 s, -[SBBacklightController defaultLockScreenDimInterval])
+ * runs behind the overlay. While SpringBoard's main thread is busy with startup, the
+ * AWAttentionLostEvent waits on the main queue; it is handled as soon as the queue drains, just
+ * before the overlay goes, and the backlight fades out. An iPhone reports ready well inside 6 s.
+ * -[ITAttentionAwareIdleTimer reset] gives the timer a new context, and a lost event that carries
+ * the old one is dropped. A reset is therefore queued every second until FBSystemShell is ready,
+ * then once more, so the lock screen keeps its full interval after the overlay is dismissed.
+ * Not needed once SpringBoard reports ready within 6 s of presenting the lock screen.
+ */
+#define BOOT_IDLE_HOLD_SECONDS 1
+#define BOOT_IDLE_HOLD_TICKS 180
+#define FB_SYSTEM_SHELL_READY 2
+
+/* 1: FBSystemShell is ready for interaction; 0: not yet; -1: this build has no such getters. */
+static int
+system_shell_ready(void)
+{
+    Class cls = objc_getClass("FBSystemShell");
+    SEL shared = sel_registerName("sharedInstance");
+    if (!cls || !class_getClassMethod(cls, shared)) return -1;
+    id shell = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+    if (!shell) return 0;
+    SEL state = sel_registerName("_state");
+    if (!class_respondsToSelector(object_getClass(shell), state)) return -1;
+    return ((unsigned long long (*)(id, SEL))objc_msgSend)(shell, state) >= FB_SYSTEM_SHELL_READY;
+}
+
+static void
+boot_idle_hold(void *context)
+{
+    uintptr_t tick = (uintptr_t)context + 1;
+    int ready = system_shell_ready();
+    sb26_reset_idle_timer("annibale-boot-overlay");
+    if (ready != 0 || tick >= BOOT_IDLE_HOLD_TICKS) {
+        fprintf(stderr, "sb26: boot overlay idle hold ended after %lu ticks (shell ready %d)\n",
+            (unsigned long)tick, ready);
+        return;
+    }
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, BOOT_IDLE_HOLD_SECONDS * NSEC_PER_SEC),
+        dispatch_get_main_queue(), (void *)tick, boot_idle_hold);
+}
+
 static void
 wake_screen_for_unlock(void)
 {
@@ -459,6 +506,9 @@ install_unlock(void)
             });
         }
     });
+
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, BOOT_IDLE_HOLD_SECONDS * NSEC_PER_SEC),
+        dispatch_get_main_queue(), NULL, boot_idle_hold);
 
     if (!sb26_boot_arg_present("autounlock=1")) {
         fprintf(stderr, "sb26: autounlock!=1, the lock screen stays until it is swiped away\n");

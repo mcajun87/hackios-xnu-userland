@@ -50,6 +50,16 @@
 31. `0031-fd-heap-and-cache-reuse.patch`：批 11 切片 B（`ring_heap` 与 `default_heap` 接纳扩展、`heap_clean` 跳过忙条目及 `fd bo stats` 汇总；`freedreno_bo_cache.c` 与 `tools/mesa/air/` 均保持 `0030` 基线）。
     - `bo_new()` 在判定 heap 前剥除 `!dev->has_cached_coherent` 下的 `FD_BO_CACHED_COHERENT`，将 GPU 只读小描述符（`0x402`/`0x403`/`0x2`/`0x3`）纳入 `ring_heap`，并将非图像 `FD_BO_NOMAP`（`0x4`，`256` 字节对齐，置 `prefaulted = true`）纳入 `default_heap`。
     - `heap_clean()` 遇忙 `sa_bo` 改为 `continue` 跳过；`freedreno_bo.c` 附带 5 秒活跃窗 `fd bo stats` 汇总。设计与二分范围见顶层工作区 `out/goal-1124/batch9/mesa-0031-design.md`。
+32. `0032-fd-bo-cache-reuse-and-stats.patch`：批 27 `b5r83` 切片（`freedreno_bo_cache.c` 忙节点跳过复用、Mac/iOS 缓存上限与保留窗口调整、以及 `fd bo stats` 缓存统计接入）。
+    - `find_in_bucket()` 遇到 `fd_bo_state(entry) != FD_BO_STATE_IDLE` 时改为 `continue`，仅摘除已复用的空闲 BO 并保持剩余节点 `free_time` 递增顺序；`fd_bo_cache_init()` 与 `fd_bo_cache_cleanup()` 在 `__APPLE__` 下分别将 `cache_max_size` 提至 `128 MiB`、保留窗口扩至 `<= 3s`。
+    - 在 `fd_bo_cache_alloc()`、`fd_bo_cache_cleanup()`（`time != 0`）与 `fd_bo_cache_free()` 驱逐路径接入 `fd_bo_stats_note()`，按 `cache->name` 区分 `bo_cache` 与 `ring_cache`。
+33. `0033-fd-heap-clean-one-fence-lock.patch`：批 29 转场性能切片（`freedreno_bo.c`、`freedreno_bo_heap.c`、`freedreno_priv.h`），减少 backboardd 堆分配路径上的锁竞争与时钟陷入。
+    - `heap_clean()` 在遇到第一个带 fence 的条目时才拿一次 `fence_lock`，用新增的 `fd_bo_state_locked()` 判定，释放放到解锁之后；heap 按 pipe 记录忙条目中最早的 ufence（最多 4 个 pipe，超出时退回整条扫描），这些 fence 都未到达时只检查新加入的条目。
+    - `fd_bo_stats_note()` 对堆分配记录每 256 次读一次时钟，其他记录照旧。宿主测试 `tools/mesa/tests/test-fd-bo-cache-reuse.py --mutations` 覆盖 0031～0033 的堆与缓存变异。
+34. `0034-fd-bo-purge-on-refusal.patch`：批 29 GPU 地址空间切片（`freedreno_bo.c`、`freedreno_bo_cache.c`、`freedreno_priv.h`）。所有进程共用内核的一个 GPU 地址空间，本进程 BO cache 里的缓冲同样占着别的分配要用的地址。
+    - `bo_new()` 在内核拒绝新建 BO 后，把 `bo_cache` 与 `ring_cache` 里的 BO 全部还给内核，有归还时再请求一次；做法与上游 amdgpu winsys 在 `amdgpu_bo_create` 失败后 `amdgpu_clean_up_buffer_managers` 再重试一致。内核侧 `AnnibaleGPUMemory.inc` 的 `reclaimSpace()` 同时回收各客户端的保留池。
+    - `fd_bo_from_dmabuf_drm()` 导入 IOSurface 时，内核以 `ENOSPC`、`EMFILE` 或 `ENOMEM` 拒绝，同样归还一次后重试，其他错误照旧返回。
+    - `fd_bo_cache_cleanup()` 改为返回放掉的 BO 数。每次归还打印一行 `fd bo purge: …`。宿主测试 `test-fd-bo-cache-reuse.py --mutations` 覆盖 0034 的归还、重试与导入分支。
 
 `rebase-26/` 下的补丁按文件名顺序应用。两个 `0004` 开头的补丁分别来自 Turnip 与 A830 两条工作，修改的文件互不重叠。应用这一层补丁后的源码树，加上 `tools/mesa/annibale-drm` 与 `tools/mesa/air`，就是真机 AIR 库的构建源；`PREPARE=1 VERSION=26.2.5 SHA256=… REBASE=26 tools/mk-mesa.sh` 只执行到这一步，arm64e 构建见顶层 `tools/k90auto/setup-mesa-arm64e.py`。
 

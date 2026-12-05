@@ -22,10 +22,9 @@ With --rest, the other jobs of iOS follow (their standard error on the console a
 only when named in OSLOG), and with them the "launch angels" (System/Library/LaunchAngels: the
 applications without an icon that draw parts of the system's own interface in a process of their
 own -- the wallpaper, the keyboard, the now playing controls -- and are reached through a Mach
-service like a daemon), but strictly on demand: whatever starts them by
-itself (RunAtLoad, KeepAlive) is taken out, so that launchd runs one only when a program asks
-for one of its Mach services. That is how an application finds the daemons it needs without
-all 490 of them being started at boot. Left out: jobs without Mach services (nothing could
+service like a daemon). These jobs retain their Mach services and XPC activities. The two Photos
+services also retain their native fast-pass tasks and scheduling criteria. RunAtLoad, KeepAlive
+and the remaining startup triggers are removed. Left out: jobs without Mach services (nothing could
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
 """
@@ -59,14 +58,17 @@ import sys
 # It needs no hardware we have not got, and it serves its clients whether or not it reaches a push courier,
 # which it never will: the courier wants a device identity rooted in the Secure Enclave this phone has not
 # got (apsd -> mobileactivationd, "Device is probably unactivated"), so the push itself stays out of reach.)
-# CommCenter runs, as com.apple.CommCenter-noncellular: launchd picks that variant by the device tree (no
-# "baseband" node), and the cellular plist is skipped below. Without it nothing answers
-# com.apple.commcenter.coretelephony.xpc, SpringBoard's SBTelephonyManager takes its call-control failure
-# path once a second and resets the idle timer each time ("TelephonyManager:UpdateSB"), so the screen
-# never dimmed or locked by itself (kernel-12377-lens2-w55..w59). On kernel-12377-lens2-w60 it ran for
-# minutes without a restart and auto-lock fired at 40, 42 and 60 s. It once crash-looped every fifteen
-# seconds on the missing AppleIPAppender and AppleBasebandPCI drivers; if that comes back, those two are
-# where it dies.
+# CommCenter has two plists with the same label, com.apple.CommCenter, and both are shipped: launchd loads
+# com.apple.CommCenter.plist when the device tree has a "baseband" node (_LimitLoadToDeviceTree) and
+# com.apple.CommCenter-noncellular.plist when it has none (_LimitLoadFromDeviceTree). The kernel makes that
+# node only with the boot argument bb=1, together with Apple's PCIe baseband services
+# (iokit/Kernel/AnnibaleBaseband.cpp in hackios-xnu-kernel); without bb=1 CommCenter runs non-cellular.
+# Without CommCenter nothing answers com.apple.commcenter.coretelephony.xpc, SpringBoard's
+# SBTelephonyManager takes its call-control failure path once a second and resets the idle timer each
+# time ("TelephonyManager:UpdateSB"), so the screen never dimmed or locked by itself
+# (kernel-12377-lens2-w55..w59). On kernel-12377-lens2-w60 it ran for minutes without a restart and
+# auto-lock fired at 40, 42 and 60 s. It once crash-looped every fifteen seconds on the missing
+# AppleIPAppender and AppleBasebandPCI drivers; if that comes back, those two are where it dies.
 # (four queries, answers of 159, 842, 200 and 107 bytes), and trustd, geod, maild, gamed, cloudd,
 # StocksWidget and nsurlsessiond all open TLS to Apple and Akamai (17.248.214.x, 17.253.39.x,
 # 2.16.56.93, 23.11.40.157, 95.100.176.233). "net_test: en0: flags 0x8802" was read 0.1 s into user
@@ -345,10 +347,6 @@ if rest:
         label = name[:-len('.plist')]
         if not name.endswith('.plist') or label in labels or any(word in label for word in DENY):
             continue
-        # The AppleBasebandPCI cellular plist carries CommCenter's label too; the noncellular one is the
-        # job for a device with no modem.
-        if label == 'com.apple.CommCenter':
-            continue
         with open(f'{directory}/{name}', 'rb') as f:
             job = normalize_job_plist(plistlib.load(f), FEATURE_FLAGS)
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
@@ -358,11 +356,23 @@ if rest:
         # XPC_ACTIVITY_CHECK_IN reads its criteria from them. With them taken out, osanalyticshelper's
         # check-in got no criteria dictionary and stopped in libxpc's xpc_dictionary_get_int64 each
         # time it started (docs/analysis/2026-11-09-crash-reports.md in the top-level repository).
-        activities = (job.get('LaunchEvents') or {}).get('com.apple.xpc.activity')
+        events = job.get('LaunchEvents') or {}
+        retained = {}
+        if events.get('com.apple.xpc.activity'):
+            retained['com.apple.xpc.activity'] = events['com.apple.xpc.activity']
+        # nsurlsessiond uses this event to wake weatherd for its background sessions.
+        if label == 'com.apple.weatherd' and events.get('com.apple.nsurlsessiond-events'):
+            retained['com.apple.nsurlsessiond-events'] = events['com.apple.nsurlsessiond-events']
+        # dasd resolves the Photos fast-pass completion chain across these two jobs.
+        if label in ('com.apple.cloudphotod', 'com.apple.mediaanalysisd'):
+            fastpass = {name: task for name, task in events.get('com.apple.bg.system.task', {}).items()
+                        if 'FastPassTask' in task.get('NonRepeatingTask', {})}
+            if fastpass:
+                retained['com.apple.bg.system.task'] = fastpass
         for key in startup_triggers:
             job.pop(key, None)
-        if activities:
-            job['LaunchEvents'] = {'com.apple.xpc.activity': activities}
+        if retained:
+            job['LaunchEvents'] = retained
         if label == 'com.apple.timed':
             job['RunAtLoad'] = True
             job['KeepAlive'] = {'SuccessfulExit': False}
@@ -385,4 +395,4 @@ if rest:
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
         count += 1
-    print(f'  ... and {count} more jobs, started on demand only')
+    print(f'  ... and {count} more on-demand jobs')

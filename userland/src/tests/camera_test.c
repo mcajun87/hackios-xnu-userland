@@ -5,6 +5,7 @@
  *        camera_test focus [STEP] [FRAMES]
  *        camera_test native-back [OUTPUT]
  *        camera_test stream SENSOR [FRAMES LINES GAIN FLL]...
+ *        camera_test scan SENSOR OUTFILE new|append [FRAMES LINES GAIN FLL]...
  *        camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]
  *        camera_test cycle [FRAMES]
  *        camera_test noise [SENSOR|all]
@@ -13,6 +14,8 @@
  *   stream: native frames of sensor 1 (back) or 2 (front) in one session; each group of four numbers asks
  *   for an exposure (lines, the gain register, the frame's length in lines) and takes FRAMES frames with
  *   it. The first failed capture ends the run and prints the kernel's capture status.
+ *   scan: stream's exposures and frames, one CSV row a frame in OUTFILE: what was asked, what the frame
+ *   reports, and its measured levels; the first and last frame of a group also count the 256-byte chunks.
  *   raw: reads FRAMES frames (default 150) from the kernel's /dev/annibale-camera, with src/camera_isp.c's
  *   exposure (unless noae: the kernel's, boot-args cam_shutter and cam_gain) and white balance working
  *   on them, says what came and how fast, and leaves the last one as a picture for the host (xl
@@ -34,6 +37,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <stdbool.h>
+#include <sys/stat.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +45,38 @@
 #include <unistd.h>
 #include "camera_isp.h"
 #include "camera_device_native.inc"
+
+struct chunks256_stats {
+	size_t          chunks;
+	size_t          even_nonzero, even_total;
+	size_t          odd_nonzero, odd_total;
+};
+
+/* Complete 256-byte chunks: page-aligned DMA starts at dma_address[8]==0, so even indexes map to addr[8]==0. */
+static void
+chunks256_measure(const uint8_t *raw, size_t bytes, struct chunks256_stats *stats)
+{
+	memset(stats, 0, sizeof(*stats));
+	stats->chunks = bytes / 256;
+	for (size_t ci = 0; ci < stats->chunks; ci++) {
+		const uint8_t *chunk = raw + ci * 256;
+		bool any_nz = false;
+
+		for (size_t b = 0; b < 256; b++) {
+			if (chunk[b] != 0) {
+				any_nz = true;
+				break;
+			}
+		}
+		if ((ci & 1u) == 0) {
+			stats->even_total++;
+			stats->even_nonzero += any_nz;
+		} else {
+			stats->odd_total++;
+			stats->odd_nonzero += any_nz;
+		}
+	}
+}
 
 static int
 native(uint32_t sensor, const char *output)
@@ -77,37 +113,16 @@ native(uint32_t sensor, const char *output)
 	const struct annibale_camera_frame *frame = (const void *)buffer;
 	const uint8_t *raw_bytes = buffer + frame->header_bytes;
 	size_t raw_len = (size_t)profile.stride * profile.height;
-	size_t n_chunks = raw_len / 256, odd_total = 0, odd_nz = 0, even_total = 0, even_nz = 0;
+	struct chunks256_stats chunks;
 	struct isp_stats stats;
 
-	for (size_t ci = 0; ci < n_chunks; ci++) {
-		const uint8_t *chunk = raw_bytes + ci * 256;
-		bool any_nz = false;
-		for (size_t b = 0; b < 256; b++) {
-			if (chunk[b] != 0) {
-				any_nz = true;
-				break;
-			}
-		}
-		/* Page-aligned DMA starts at dma_address[8]==0, so even ci maps to addr[8]==0 and odd ci to addr[8]==1. */
-		if ((ci & 1u) == 0) {
-			even_total++;
-			if (any_nz) {
-				even_nz++;
-			}
-		} else {
-			odd_total++;
-			if (any_nz) {
-				odd_nz++;
-			}
-		}
-	}
+	chunks256_measure(raw_bytes, raw_len, &chunks);
 	isp_measure(NULL, frame, raw_bytes, &stats);
 	printf("camera_test: native frame=%llu time=%llu %ux%u stride=%u bayer=%u bytes=%zd "
 	    "R=%.1f G=%.1f B=%.1f above black chunks256=%zu addr_bit8_0=%zu/%zu addr_bit8_1=%zu/%zu\n",
 	    frame->sequence, frame->time, frame->width, frame->height,
 	    frame->stride, frame->bayer, got, stats.mean[0], stats.mean[1], stats.mean[2],
-	    n_chunks, even_nz, even_total, odd_nz, odd_total);
+	    chunks.chunks, chunks.even_nonzero, chunks.even_total, chunks.odd_nonzero, chunks.odd_total);
 	if (output != NULL) {
 		FILE *file = fopen(output, "wb");
 
@@ -209,6 +224,172 @@ stream(uint32_t sensor, int count, char **groups)
 	}
 	free(buffer);
 	close(device);
+	return result;
+}
+
+struct scan_group {
+	uint32_t        frames, lines, gain, fll;
+};
+
+static bool
+scan_number(const char *text, uint32_t *value)
+{
+	char *end;
+	unsigned long n;
+
+	if (text == NULL || *text == '\0' || *text == '-') {
+		return false;
+	}
+	errno = 0;
+	n = strtoul(text, &end, 10);
+	if (errno != 0 || end == text || *end != '\0' || n > UINT32_MAX) {
+		return false;
+	}
+	*value = (uint32_t)n;
+	return true;
+}
+
+/*
+ * scan: stream's frames with the exposures asked for, one CSV row a frame. The first and last frame of
+ * each group also have the 256-byte chunks counted (blank in the rows between): chunks256 is all complete
+ * chunks, even_chunks and odd_chunks the nonzero ones at even and odd chunk indexes, nonzero_chunks their sum.
+ */
+static int
+scan(const char *sensor_text, const char *output, const char *mode, int count, char **args)
+{
+	struct annibale_camera_profile profile;
+	struct annibale_camera_capture capture;
+	struct scan_group *specs;
+	struct isp_stats stats;
+	uint32_t sensor;
+	bool append;
+	int result = 0;
+
+	if ((strcmp(mode, "new") != 0 && strcmp(mode, "append") != 0) || count == 0 || count % 4 != 0 ||
+	    !scan_number(sensor_text, &sensor)) {
+		fprintf(stderr, "usage: camera_test scan SENSOR OUTFILE new|append [FRAMES LINES GAIN FLL]...\n");
+		return 2;
+	}
+	append = strcmp(mode, "append") == 0;
+	size_t group_count = (size_t)count / 4;
+	uint64_t wanted = 0;
+
+	specs = calloc(group_count, sizeof(*specs));
+	if (specs == NULL) {
+		perror("camera_test: scan groups");
+		return 1;
+	}
+	for (size_t i = 0; i < group_count; i++) {
+		struct scan_group *g = &specs[i];
+
+		if (!scan_number(args[i * 4], &g->frames) || !scan_number(args[i * 4 + 1], &g->lines) ||
+		    !scan_number(args[i * 4 + 2], &g->gain) || !scan_number(args[i * 4 + 3], &g->fll) || g->frames == 0) {
+			fprintf(stderr, "camera_test: scan: group %zu is not four decimal numbers, with FRAMES over zero\n", i);
+			free(specs);
+			return 2;
+		}
+		wanted += g->frames;
+	}
+	FILE *file = fopen(output, append ? "a" : "w");
+
+	if (file == NULL) {
+		perror("camera_test: scan output");
+		free(specs);
+		return 1;
+	}
+	bool header = !append;
+
+	if (append) {
+		struct stat st;
+
+		header = stat(output, &st) != 0 || st.st_size == 0;
+	}
+	if (header && fputs("record,sensor,frame_index,sequence,group,req_lines,req_gain,req_fll,"
+	    "meta_lines,meta_gain,meta_fll,meanR,meanG,meanB,key,bright,chunks256,even_chunks,odd_chunks,nonzero_chunks\n",
+	    file) == EOF) {
+		perror("camera_test: scan output");
+		fclose(file);
+		free(specs);
+		return 1;
+	}
+	int device = camera_native_open(sensor, &profile);
+
+	if (device < 0) {
+		perror("camera_test: scan open");
+		fclose(file);
+		free(specs);
+		return 1;
+	}
+	size_t bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;
+	uint8_t *buffer = malloc(bytes);
+
+	if (buffer == NULL) {
+		perror("camera_test: scan buffer");
+		close(device);
+		fclose(file);
+		free(specs);
+		return 1;
+	}
+	uint32_t frame_index = 0;
+	uint64_t rows = 0;
+
+	for (size_t gi = 0; gi < group_count && result == 0; gi++) {
+		struct scan_group *g = &specs[gi];
+		struct annibale_camera_command c = { .command = ANNIBALE_CAMERA_EXPOSURE, .a = g->lines, .b = g->gain, .c = g->fll };
+
+		if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+			printf("camera_test: scan: exposure %u lines, gain %u, frame %u refused: %s\n", c.a, c.b, c.c, strerror(errno));
+			result = 1;
+			break;
+		}
+		for (uint32_t got = 0; got < g->frames; got++) {
+			if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
+				printf("camera_test: scan: lines %u gain %u frame %u: frame %u of %u failed: %s; state=%u error=%u "
+				    "flags=%#x buf=%#x top=%#x rx=%#x path=%#x consumed=%#x fifo=%u reset=%#x wm=%#x\n", c.a, c.b, c.c,
+				    got + 1, g->frames, strerror(errno), capture.state, capture.error, capture.flags, capture.buf_done,
+				    capture.top_irq, capture.rx_irq, capture.path_irq, capture.consumed_addr, capture.fifo_count,
+				    capture.reset_status, capture.wm_cfg);
+				result = 1;
+				break;
+			}
+			const struct annibale_camera_frame *frame = (const void *)buffer;
+			const uint8_t *raw = buffer + frame->header_bytes;
+			bool edge = got == 0 || got + 1 == g->frames;
+			struct chunks256_stats chunks = { 0 };
+			int written, ended;
+
+			isp_measure(NULL, frame, raw, &stats);
+			if (edge) {
+				chunks256_measure(raw, (size_t)frame->stride * frame->height, &chunks);
+			}
+			written = fprintf(file, "scan,%u,%u,%llu,%zu,%u,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f",
+			    frame->sensor, frame_index, frame->sequence, gi, g->lines, g->gain, g->fll,
+			    frame->exposure_lines, frame->gain, frame->frame_lines,
+			    stats.mean[0], stats.mean[1], stats.mean[2], stats.key, stats.bright);
+			if (edge) {
+				ended = fprintf(file, ",%zu,%zu,%zu,%zu\n", chunks.chunks, chunks.even_nonzero, chunks.odd_nonzero,
+				    chunks.even_nonzero + chunks.odd_nonzero);
+			} else {
+				ended = fprintf(file, ",,,,\n");
+			}
+			if (written < 0 || ended < 0) {
+				perror("camera_test: scan output");
+				result = 1;
+				break;
+			}
+			rows++;
+			frame_index++;
+		}
+	}
+	free(buffer);
+	close(device);
+	if (fclose(file) != 0) {
+		perror("camera_test: scan output");
+		result = 1;
+	}
+	free(specs);
+	printf("camera_test: scan: sensor %u: %llu rows of %llu frames asked for, %zu groups, in %s\n", sensor,
+	    (unsigned long long)rows, (unsigned long long)wanted, group_count, output);
 	return result;
 }
 
@@ -646,6 +827,9 @@ main(int argc, char **argv)
 	if (argc >= 3 && strcmp(argv[1], "stream") == 0) {
 		return stream((uint32_t)atoi(argv[2]), argc - 3, argv + 3);
 	}
+	if (argc >= 5 && strcmp(argv[1], "scan") == 0) {
+		return scan(argv[2], argv[3], argv[4], argc - 5, argv + 5);
+	}
 	if (argc >= 2 && strcmp(argv[1], "raw") == 0) {
 		bool ae = true, awb = true, keep_raw = false, full = false;
 		int sensor = -1;
@@ -681,6 +865,6 @@ main(int argc, char **argv)
 	if (argc >= 2 && strcmp(argv[1], "cycle") == 0) {
 		return cycle(argc >= 3 ? atoi(argv[2]) : 30);
 	}
-	fprintf(stderr, "usage: camera_test native [OUTPUT]\n       camera_test native-back [OUTPUT]\n       camera_test focus [STEP] [FRAMES]\n       camera_test stream SENSOR [FRAMES LINES GAIN FLL]...\n       camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n");
+	fprintf(stderr, "usage: camera_test native [OUTPUT]\n       camera_test native-back [OUTPUT]\n       camera_test focus [STEP] [FRAMES]\n       camera_test stream SENSOR [FRAMES LINES GAIN FLL]...\n       camera_test scan SENSOR OUTFILE new|append [FRAMES LINES GAIN FLL]...\n       camera_test raw [FRAMES] [noae] [noawb] [keepraw|full] [ccm M] [sensor N]\n       camera_test cycle [FRAMES]\n       camera_test noise [SENSOR|all]\n");
 	return 2;
 }
