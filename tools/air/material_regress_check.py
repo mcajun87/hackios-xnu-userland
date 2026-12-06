@@ -80,7 +80,7 @@ def compare_case(ref_bytes: bytes, test_bytes: bytes, meta: dict,
                     adiff = abs(r_val[c] - t_val[c])
                     if adiff > max_err:
                         max_err = adiff
-                    f16_tol = 2e-3 if meta.get("name") == "glass_fbfetch_c1" else 1e-3
+                    f16_tol = 2e-3 if meta.get("name") in ("glass_fbfetch_c1", "glass_srgb_c1", "glass_bgr10a2_c1") else 1e-3
                     if ulp > 2 and adiff > f16_tol:
                         bad = True
                 if bad:
@@ -118,6 +118,9 @@ def compare_case(ref_bytes: bytes, test_bytes: bytes, meta: dict,
 def compare_dirs(ref_dir: Path, test_dir: Path, allow_fmt94_8bit: bool) -> int:
     ref_doc = json.loads((ref_dir / "cases.json").read_text())
     test_doc = json.loads((test_dir / "cases.json").read_text())
+    if ref_doc.get("pattern_format", "bgra8") != test_doc.get("pattern_format", "bgra8"):
+        print("FAIL: source texture formats differ")
+        return 1
     test_by_name = {c["name"]: c for c in test_doc["cases"]}
     failed = 0
     for meta in ref_doc["cases"]:
@@ -143,7 +146,7 @@ def compare_dirs(ref_dir: Path, test_dir: Path, allow_fmt94_8bit: bool) -> int:
     return 1 if failed else 0
 
 
-def build_and_run_native(work: Path) -> int:
+def build_and_run_native(work: Path, float_source: bool = False) -> int:
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     record = {"commands": [], "inputs": {}, "device_tested": False}
@@ -181,11 +184,11 @@ def build_and_run_native(work: Path) -> int:
 
     ref_dir = work / "native-pixels"
     out = run([work / "macosx-probe", "--metallib", work / "macosx.metallib",
-               "--output", ref_dir], "native.log")
-    if "cases=18 ok" not in out:
-        raise RuntimeError(f"expected 18 reference cases, got:\n{out}")
+               "--output", ref_dir] + (["--float-source"] if float_source else []), "native.log")
+    if "cases=22 ok" not in out:
+        raise RuntimeError(f"expected 22 reference cases, got:\n{out}")
 
-    # Self-comparison must pass with 0 mismatches across all 16 cases.
+    # Self-comparison must pass with 0 mismatches across all reference cases.
     if compare_dirs(ref_dir, ref_dir, allow_fmt94_8bit=False) != 0:
         raise RuntimeError("self-comparison failed")
 
@@ -212,7 +215,7 @@ def build_and_run_native(work: Path) -> int:
         for name in ("macosx.metallib", "iphoneos.metallib", "iphoneos-probe")
     }
     (work / "validation.json").write_text(json.dumps(record, indent=2) + "\n")
-    print("PASS: 18 native material + G3 cases, self-compare ok, negative perturbation caught, signed arm64e iOS probe")
+    print("PASS: 22 native material + G3 cases, self-compare ok, negative perturbation caught, signed arm64e iOS probe")
     return 0
 
 
@@ -221,13 +224,17 @@ def main() -> int:
     p.add_argument("--work-dir", type=Path, help="output directory for build + macOS native reference")
     p.add_argument("--compare", nargs=2, type=Path, metavar=("REF_DIR", "TEST_DIR"),
                    help="compare two material_regress dump directories")
+    p.add_argument("--float-source", action="store_true",
+                   help="use an RGBA16Float source pattern when building the native reference")
     p.add_argument("--allow-format94-8bit", action="store_true",
                    help="relax bgr10a2 tolerance to 4/1023 for pre-S6 baseline comparisons")
     args = p.parse_args()
     if args.compare:
+        if args.float_source:
+            p.error("--compare reads the source format from each manifest")
         return compare_dirs(args.compare[0], args.compare[1], args.allow_format94_8bit)
     if args.work_dir:
-        return build_and_run_native(args.work_dir)
+        return build_and_run_native(args.work_dir, args.float_source)
     p.error("specify --work-dir or --compare")
     return 2
 

@@ -70,6 +70,19 @@ def main():
                     "wrong-data1.log", expected=1)
         if "cases=8 failed=8 pixels=3072" not in wrong:
             raise RuntimeError("wrong DATA1 read was not detected in every case")
+        large_pixels = 8 * 2 * 2048 * 1536
+        for flag, failed in (([], 0), (["--wrong-data1"], 8)):
+            log = "large-wrong.log" if flag else "large.log"
+            result = run([work / "macosx-probe", "--metallib", work / "macosx.metallib", "--large", *flag],
+                         log, expected=int(bool(failed)))
+            if f"cases=8 failed={failed} pixels={large_pixels}" not in result:
+                raise RuntimeError(f"{log}: incomplete large-target comparison")
+        for flag, mismatches in (([], 0), (["--wrong-data1"], 512)):
+            log = "msaa-wrong.log" if flag else "msaa.log"
+            result = run([work / "macosx-probe", "--metallib", work / "macosx.metallib", "--msaa4", *flag],
+                         log, expected=int(bool(mismatches)))
+            if f"samples=4 compared=512 mismatches={mismatches}" not in result:
+                raise RuntimeError(f"{log}: incomplete per-sample comparison")
         rejected_output = work / "rejected-output"
         (rejected_output / "loaded-pass-normal-0.bgra").mkdir(parents=True)
         run([work / "macosx-probe", "--metallib", work / "macosx.metallib", "--wrong-data1",

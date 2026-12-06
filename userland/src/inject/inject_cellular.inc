@@ -1,7 +1,7 @@
 /*
  * inject_cellular.inc — CoreTelephony / SystemStatus live status integration
  * reading from /dev/annibale-modem
- * and kern.annibale.{modem_state,cellular_bars,cellular_rat,cellular_operator,cellular_sim_state}.
+ * and kern.annibale.{modem_state,cellular_bars,cellular_operator,cellular_sim_state}.
  * Included by src/inject_app.c.
  */
 
@@ -29,35 +29,56 @@ struct annibale_modem_user_status {
 	char     operator_name[32];
 };
 
-/* Live kernel cellular state cache (refreshed at most once every 2 seconds). */
+static bool
+annibale_read_modem_snapshot(struct annibale_modem_user_status *status)
+{
+	int fd = open("/dev/annibale-modem", O_RDONLY | O_NONBLOCK);
+	if (fd < 0) {
+		return false;
+	}
+	ssize_t size = read(fd, status, sizeof(*status));
+	close(fd);
+	return size == (ssize_t)sizeof(*status) && status->magic == 0x414e4e4du;
+}
+
+/* Reuse each snapshot for two seconds while the monotonic clock is available. */
 static pthread_mutex_t cell_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
-	time_t   last_poll;
+	struct timespec last_poll;
+	bool     polled;
+	bool     service_snapshot_valid;
+	bool     in_service;
 	int      modem_state;
-	int      bars;
+	int      bars; /* Negative when signal strength is unavailable. */
 	int      sim_state;
 	int      rsrp_dbm;
 	uint16_t mcc;
 	uint16_t mnc;
 	char     rat[16];
 	char     operator_name[32];
-} cell_cache = { .rsrp_dbm = -140, .rat = "None" };
+} cell_cache;
 
 static void
 annibale_refresh_cellular_state(void)
 {
-	time_t now = time(NULL);
+	struct timespec now;
 	size_t sz;
 	int val = 0;
 
 	pthread_mutex_lock(&cell_cache_lock);
-	if (now - cell_cache.last_poll < 2 && cell_cache.last_poll != 0) {
+	bool clock_ok = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
+	if (clock_ok && cell_cache.polled &&
+	    (now.tv_sec - cell_cache.last_poll.tv_sec < 2 ||
+	    (now.tv_sec - cell_cache.last_poll.tv_sec == 2 && now.tv_nsec < cell_cache.last_poll.tv_nsec))) {
 		pthread_mutex_unlock(&cell_cache_lock);
 		return;
 	}
-	cell_cache.last_poll = now;
-	cell_cache.mcc = 0;
-	cell_cache.mnc = 0;
+	cell_cache = (__typeof__(cell_cache)){
+		.last_poll = clock_ok ? now : (struct timespec){0},
+		.polled = clock_ok,
+		.bars = -1,
+		.rsrp_dbm = -140,
+	};
 
 	sz = sizeof(val);
 	if (sysctlbyname("kern.annibale.modem_state", &val, &sz, NULL, 0) == 0) {
@@ -75,40 +96,32 @@ annibale_refresh_cellular_state(void)
 	if (sysctlbyname("kern.annibale.cellular_rsrp", &val, &sz, NULL, 0) == 0) {
 		cell_cache.rsrp_dbm = val;
 	}
-	sz = sizeof(cell_cache.rat) - 1;
-	if (sysctlbyname("kern.annibale.cellular_rat", cell_cache.rat, &sz, NULL, 0) == 0) {
-		cell_cache.rat[sz] = '\0';
-	}
 	sz = sizeof(cell_cache.operator_name) - 1;
 	if (sysctlbyname("kern.annibale.cellular_operator", cell_cache.operator_name, &sz, NULL, 0) == 0) {
 		cell_cache.operator_name[sz] = '\0';
+	} else {
+		cell_cache.operator_name[0] = '\0';
 	}
 
 	/* Also read binary snapshot from /dev/annibale-modem when MCC/MNC or full status is available. */
-	int fd = open("/dev/annibale-modem", O_RDONLY | O_NONBLOCK);
-	if (fd >= 0) {
-		struct annibale_modem_user_status st;
-		if (read(fd, &st, sizeof(st)) == (ssize_t)sizeof(st) && st.magic == 0x414e4e4du) {
-			cell_cache.modem_state = (int)st.state;
-			cell_cache.bars = (int)(st.signal_bars <= 4 ? st.signal_bars : 4);
-			cell_cache.sim_state = (int)st.sim_state;
-			cell_cache.rsrp_dbm = st.rsrp_dbm;
-			cell_cache.mcc = st.mcc;
-			cell_cache.mnc = st.mnc;
-			if (st.rat[0] != '\0') {
-				strlcpy(cell_cache.rat, st.rat, sizeof(cell_cache.rat));
-			}
-			if (st.operator_name[0] != '\0') {
-				strlcpy(cell_cache.operator_name, st.operator_name, sizeof(cell_cache.operator_name));
-			}
-		}
-		close(fd);
+	struct annibale_modem_user_status st;
+	if (annibale_read_modem_snapshot(&st)) {
+		/* OFF can come from a disabled driver or from standalone SSR. */
+		cell_cache.service_snapshot_valid = st.state != 0;
+		cell_cache.in_service = (st.state == 5 || st.state == 6) && st.sim_state == 2 && st.reg_state == 1;
+		cell_cache.modem_state = (int)st.state;
+		cell_cache.bars = (int)(st.signal_bars <= 4 ? st.signal_bars : 4);
+		cell_cache.sim_state = (int)st.sim_state;
+		cell_cache.rsrp_dbm = st.rsrp_dbm;
+		cell_cache.mcc = st.mcc;
+		cell_cache.mnc = st.mnc;
+		strlcpy(cell_cache.rat, st.rat, sizeof(cell_cache.rat));
+		strlcpy(cell_cache.operator_name, st.operator_name, sizeof(cell_cache.operator_name));
 	}
 	if (cell_cache.modem_state < 4) {
 		cell_cache.bars = 0;
 		cell_cache.mcc = 0;
 		cell_cache.mnc = 0;
-		strlcpy(cell_cache.rat, "None", sizeof(cell_cache.rat));
 		cell_cache.operator_name[0] = '\0';
 	}
 	pthread_mutex_unlock(&cell_cache_lock);
@@ -118,7 +131,6 @@ annibale_refresh_cellular_state(void)
 static IMP orig_ctcarrier_name;
 static IMP orig_ctcarrier_mcc;
 static IMP orig_ctcarrier_mnc;
-static IMP orig_ctcarrier_voip;
 static IMP orig_ctnetinfo_rat;
 static IMP orig_ctnetinfo_svc_rat;
 static IMP orig_st_signal_bars;
@@ -180,27 +192,10 @@ hooked_ctcarrier_mnc(id self, SEL cmd)
 	return orig_ctcarrier_mnc ? ((id (*)(id, SEL))orig_ctcarrier_mnc)(self, cmd) : nil;
 }
 
-static signed char
-hooked_ctcarrier_voip(id self, SEL cmd)
-{
-	int state;
-	annibale_refresh_cellular_state();
-	pthread_mutex_lock(&cell_cache_lock);
-	state = cell_cache.modem_state;
-	pthread_mutex_unlock(&cell_cache_lock);
-	if (state >= 4) {
-		return 1;
-	}
-	return orig_ctcarrier_voip ? ((signed char (*)(id, SEL))orig_ctcarrier_voip)(self, cmd) : 1;
-}
-
 static const char *
 ct_rat_constant_for_kernel_rat(const char *rat)
 {
-	if (rat == NULL || rat[0] == '\0' || strcmp(rat, "None") == 0) {
-		return NULL;
-	}
-	if (strncmp(rat, "5G", 2) == 0 || strncmp(rat, "NR", 2) == 0) {
+	if (strcmp(rat, "5G") == 0 || strcmp(rat, "NR") == 0) {
 		return "CTRadioAccessTechnologyNR";
 	}
 	if (strcmp(rat, "3G") == 0 || strcmp(rat, "UMTS") == 0) {
@@ -209,21 +204,27 @@ ct_rat_constant_for_kernel_rat(const char *rat)
 	if (strcmp(rat, "GSM") == 0) {
 		return "CTRadioAccessTechnologyGSM";
 	}
-	return "CTRadioAccessTechnologyLTE";
+	if (strcmp(rat, "LTE") == 0) {
+		return "CTRadioAccessTechnologyLTE";
+	}
+	return NULL;
+}
+
+static const char *
+annibale_registered_ct_rat(void)
+{
+	annibale_refresh_cellular_state();
+	pthread_mutex_lock(&cell_cache_lock);
+	const char *ct_rat = cell_cache.in_service ? ct_rat_constant_for_kernel_rat(cell_cache.rat) : NULL;
+	pthread_mutex_unlock(&cell_cache_lock);
+	return ct_rat;
 }
 
 static id
 hooked_ctnetinfo_rat(id self, SEL cmd)
 {
-	int state;
-	char rat[sizeof(cell_cache.rat)];
-	annibale_refresh_cellular_state();
-	pthread_mutex_lock(&cell_cache_lock);
-	state = cell_cache.modem_state;
-	strlcpy(rat, cell_cache.rat, sizeof(rat));
-	pthread_mutex_unlock(&cell_cache_lock);
-	const char *ct_rat = ct_rat_constant_for_kernel_rat(rat);
-	if (state >= 4 && ct_rat != NULL) {
+	const char *ct_rat = annibale_registered_ct_rat();
+	if (ct_rat != NULL) {
 		return nsstring_from_cstr(ct_rat);
 	}
 	return orig_ctnetinfo_rat ? ((id (*)(id, SEL))orig_ctnetinfo_rat)(self, cmd) : nil;
@@ -236,15 +237,8 @@ hooked_ctnetinfo_svc_rat(id self, SEL cmd)
 	if (orig != nil) {
 		return orig;
 	}
-	int state;
-	char rat[sizeof(cell_cache.rat)];
-	annibale_refresh_cellular_state();
-	pthread_mutex_lock(&cell_cache_lock);
-	state = cell_cache.modem_state;
-	strlcpy(rat, cell_cache.rat, sizeof(rat));
-	pthread_mutex_unlock(&cell_cache_lock);
-	const char *ct_rat = ct_rat_constant_for_kernel_rat(rat);
-	if (state >= 4 && ct_rat != NULL) {
+	const char *ct_rat = annibale_registered_ct_rat();
+	if (ct_rat != NULL) {
 		Class dictCls = objc_getClass("NSDictionary");
 		id k = nsstring_from_cstr("0000000100000001");
 		id v = nsstring_from_cstr(ct_rat);
@@ -265,7 +259,7 @@ hooked_st_signal_bars(id self, SEL cmd)
 	state = cell_cache.modem_state;
 	bars = cell_cache.bars;
 	pthread_mutex_unlock(&cell_cache_lock);
-	if (state >= 4 || bars > 0) {
+	if (state >= 4 && bars >= 0) {
 		return (unsigned long)bars;
 	}
 	return orig_st_signal_bars ? ((unsigned long (*)(id, SEL))orig_st_signal_bars)(self, cmd) : 0;
@@ -274,13 +268,13 @@ hooked_st_signal_bars(id self, SEL cmd)
 static unsigned long
 hooked_st_service_state(id self, SEL cmd)
 {
-	int state;
 	annibale_refresh_cellular_state();
 	pthread_mutex_lock(&cell_cache_lock);
-	state = cell_cache.modem_state;
+	bool valid = cell_cache.service_snapshot_valid;
+	bool in_service = cell_cache.in_service;
 	pthread_mutex_unlock(&cell_cache_lock);
-	if (state >= 4) {
-		return 2; /* STTelephonyServiceStateInService */
+	if (valid) {
+		return in_service ? 2 : 0; /* SystemStatus: Service / No Service. */
 	}
 	return orig_st_service_state ? ((unsigned long (*)(id, SEL))orig_st_service_state)(self, cmd) : 0;
 }
@@ -303,7 +297,6 @@ watch_cellular_classes(void)
 		watch("CTCarrier", "carrierName", (IMP)hooked_ctcarrier_name, &orig_ctcarrier_name);
 		watch("CTCarrier", "mobileCountryCode", (IMP)hooked_ctcarrier_mcc, &orig_ctcarrier_mcc);
 		watch("CTCarrier", "mobileNetworkCode", (IMP)hooked_ctcarrier_mnc, &orig_ctcarrier_mnc);
-		watch("CTCarrier", "allowsVOIP", (IMP)hooked_ctcarrier_voip, &orig_ctcarrier_voip);
 		cell_hooks_mask |= CELL_HOOK_CARRIER;
 	}
 	if (!(cell_hooks_mask & CELL_HOOK_NETINFO) && objc_getClass("CTTelephonyNetworkInfo") != NULL) {

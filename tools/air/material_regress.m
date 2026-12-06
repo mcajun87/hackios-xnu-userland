@@ -101,6 +101,17 @@ fill_bgra_pattern(id<MTLTexture> tex, int variant)
 			}
 		}
 	}
+	if (tex.pixelFormat == MTLPixelFormatRGBA16Float) {
+		_Float16 rgba[W * H][4];
+		for (unsigned i = 0; i < W * H; i++) {
+			rgba[i][0] = (_Float16)(buf[4 * i + 2] / 255.0f);
+			rgba[i][1] = (_Float16)(buf[4 * i + 1] / 255.0f);
+			rgba[i][2] = (_Float16)(buf[4 * i] / 255.0f);
+			rgba[i][3] = (_Float16)(buf[4 * i + 3] / 255.0f);
+		}
+		[tex replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:rgba bytesPerRow:W * 8];
+		return;
+	}
 	[tex replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:buf bytesPerRow:W * 4];
 }
 
@@ -220,7 +231,7 @@ dump_tex(id<MTLTexture> tex, NSString *outDir, NSString *name,
 
 static int
 run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
-          NSString *outDir, NSMutableArray *manifest)
+          NSString *outDir, NSMutableArray *manifest, MTLPixelFormat sourceFormat)
 {
 	MTLSamplerDescriptor *sd = [[[MTLSamplerDescriptor alloc] init] autorelease];
 	sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -230,26 +241,32 @@ run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
 	id<MTLSamplerState> samp = [[dev newSamplerStateWithDescriptor:sd] autorelease];
 	if (!samp) return 2;
 
-	id<MTLTexture> srcBGRA = make_tex(dev, MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderRead);
+	id<MTLTexture> srcPattern = make_tex(dev, sourceFormat, MTLTextureUsageShaderRead);
 	id<MTLTexture> srcFP16 = make_tex(dev, MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead);
 	id<MTLTexture> sdfA8 = make_tex(dev, MTLPixelFormatA8Unorm, MTLTextureUsageShaderRead);
 	id<MTLTexture> sdfR8 = make_tex(dev, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead);
-	if (!srcBGRA || !srcFP16 || !sdfA8 || !sdfR8) return 2;
-	fill_bgra_pattern(srcBGRA, 0);
+	if (!srcPattern || !srcFP16 || !sdfA8 || !sdfR8) return 2;
+	fill_bgra_pattern(srcPattern, 0);
 	fill_fp16_pattern(srcFP16);
 	fill_sdf_pattern(sdfA8);
 	fill_sdf_pattern(sdfR8);
 
 	MTLTextureUsage rtUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 
-	/* Category 1: Liquid Glass multi-attachment framebuffer fetch. */
-	{
-		id<MTLTexture> c0 = make_tex(dev, MTLPixelFormatBGRA8Unorm, rtUsage);
+	/* Liquid Glass framebuffer fetch across color attachment formats. */
+	const struct { MTLPixelFormat format; NSString *name; } glass[] = {
+		{ MTLPixelFormatBGRA8Unorm, @"glass_fbfetch" },
+		{ MTLPixelFormatBGRA8Unorm_sRGB, @"glass_srgb" },
+		{ MTLPixelFormatBGR10A2Unorm, @"glass_bgr10a2" },
+	};
+	for (unsigned i = 0; i < sizeof(glass) / sizeof(glass[0]); i++) {
+		id<MTLTexture> c0 = make_tex(dev, glass[i].format, rtUsage);
 		id<MTLTexture> c1 = make_tex(dev, MTLPixelFormatRGBA16Float, rtUsage);
-		fill_bgra_pattern(c0, 1);
+		if (!c0 || !c1) return 2;
+		if (glass[i].format == MTLPixelFormatBGRA8Unorm) fill_bgra_pattern(c0, 1);
 		fill_fp16_pattern(c1);
 		id<MTLRenderPipelineState> p = make_pipe(dev, lib, @"mr_glass_fbfetch",
-		    MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float,
+		    glass[i].format, MTLPixelFormatRGBA16Float,
 		    ^(MTLRenderPipelineDescriptor *d) {
 			    d.colorAttachments[0].blendingEnabled = YES;
 			    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
@@ -260,7 +277,9 @@ run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
 		if (!p) return 2;
 		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 		rp.colorAttachments[0].texture = c0;
-		rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+		rp.colorAttachments[0].loadAction = glass[i].format == MTLPixelFormatBGRA8Unorm ?
+		    MTLLoadActionLoad : MTLLoadActionClear;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake(0.12, 0.47, 0.68, 0.67);
 		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 		rp.colorAttachments[1].texture = c1;
 		rp.colorAttachments[1].loadAction = MTLLoadActionLoad;
@@ -268,13 +287,13 @@ run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
 		id<MTLCommandBuffer> cb = [q commandBuffer];
 		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
 		[enc setRenderPipelineState:p];
-		[enc setFragmentTexture:srcBGRA atIndex:0];
+		[enc setFragmentTexture:srcPattern atIndex:0];
 		[enc setFragmentSamplerState:samp atIndex:0];
 		[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[enc endEncoding];
-		if (commit_and_wait(cb, "glass_fbfetch") != 0) return 2;
-		if (dump_tex(c0, outDir, @"glass_fbfetch_c0", NULL, manifest) != 0) return 2;
-		if (dump_tex(c1, outDir, @"glass_fbfetch_c1", NULL, manifest) != 0) return 2;
+		if (commit_and_wait(cb, glass[i].name.UTF8String) != 0) return 2;
+		if (dump_tex(c0, outDir, [glass[i].name stringByAppendingString:@"_c0"], NULL, manifest) != 0) return 2;
+		if (dump_tex(c1, outDir, [glass[i].name stringByAppendingString:@"_c1"], NULL, manifest) != 0) return 2;
 	}
 
 	/* Category 2: Half-precision Gaussian blur (RGBA16Float). */
@@ -357,7 +376,7 @@ run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
 		if (bc.setBlendColor) {
 			[enc setBlendColorRed:0.25f green:0.5f blue:0.75f alpha:0.5f];
 		}
-		[enc setFragmentTexture:srcBGRA atIndex:0];
+		[enc setFragmentTexture:srcPattern atIndex:0];
 		[enc setFragmentSamplerState:samp atIndex:0];
 		[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[enc endEncoding];
@@ -580,17 +599,19 @@ int
 main(int argc, char **argv)
 {
 	const char *metallib = NULL, *driver = NULL, *output_path = NULL;
+	MTLPixelFormat sourceFormat = MTLPixelFormatBGRA8Unorm;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--metallib") && i + 1 < argc) metallib = argv[++i];
+		else if (!strcmp(argv[i], "--float-source")) sourceFormat = MTLPixelFormatRGBA16Float;
 		else if (!strcmp(argv[i], "--driver") && i + 1 < argc) driver = argv[++i];
 		else if (!strcmp(argv[i], "--output") && i + 1 < argc) output_path = argv[++i];
 		else {
-			fprintf(stderr, "usage: %s --metallib FILE --output DIR [--driver DYLIB]\n", argv[0]);
+			fprintf(stderr, "usage: %s --metallib FILE --output DIR [--driver DYLIB] [--float-source]\n", argv[0]);
 			return 2;
 		}
 	}
 	if (!metallib || !output_path) {
-		fprintf(stderr, "usage: %s --metallib FILE --output DIR [--driver DYLIB]\n", argv[0]);
+		fprintf(stderr, "usage: %s --metallib FILE --output DIR [--driver DYLIB] [--float-source]\n", argv[0]);
 		return 2;
 	}
 	signal(SIGALRM, deadline);
@@ -641,13 +662,14 @@ main(int argc, char **argv)
 			if (!q) return 2;
 
 			NSMutableArray *manifest = [NSMutableArray array];
-			int rc = run_suite(dev, lib, q, outDir, manifest);
+			int rc = run_suite(dev, lib, q, outDir, manifest, sourceFormat);
 			if (rc != 0) return rc;
 
 			NSDictionary *doc = @{
 				@"device": dev.name ?: @"unknown",
 				@"class": @(object_getClassName(dev)),
 				@"cases": manifest,
+				@"pattern_format": @(format_tag(sourceFormat)),
 			};
 			NSData *json = [NSJSONSerialization dataWithJSONObject:doc
 			                                               options:NSJSONWritingPrettyPrinted

@@ -140,7 +140,7 @@ class AnntouchTests(unittest.TestCase):
         cls.spawner = directory / "annsh-spawn"
         subprocess.run([
             "xcrun", "--sdk", "macosx", "clang", "-O1", "-Wall", "-Wextra", "-Werror",
-            str(source), "-o", str(cls.spawner),
+            "-I", str(ANNSH.parent), str(source), "-o", str(cls.spawner),
         ], check=True, capture_output=True, text=True, timeout=60)
 
     def run_cli(self, steps, faults="", expected=0, **extra_env):

@@ -736,51 +736,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * sample counts (util_blitter's resolve path), and a pass would need a framebuffer, a
     * viewport and a shader to do what one copy does.
     */
-   if (draw->resolve) {
-      for (unsigned i = 0; i < draw->color_count; i++) {
-         struct rwa_texture *into = draw->resolve[i];
-
-         if (!into || !draw->color[i])
-            continue;
-         struct pipe_resource *from = draw->color[i]->res;
-         /* CoreAnimation names a resolve texture on passes whose attachment is NOT
-          * multisampled -- measured: 354 times in one 420 s run, all of them with
-          * storeAction 2 on a one-sample target. The driver draws those straight into
-          * the resolve texture and does not pass it here; the rest (a pass that loads,
-          * storeAction 4, another pixel format) is skipped rather than refused. */
-         if (from->nr_samples <= 1)
-            continue;
-         if (into->first_level != 0) {
-            say(why, why_size, "the resolve texture of colour attachment %u is a view from "
-                               "level %u, and a resolve here writes level 0", i,
-                into->first_level);
-            rc = -1;
-            goto unbind;
-         }
-         if (into->res->nr_samples > 1 || into->res->width0 != from->width0 ||
-             into->res->height0 != from->height0 ||
-             into->res->format != from->format) {
-            say(why, why_size, "the resolve texture of colour attachment %u is %ux%u of "
-                               "format %u with %u samples, and the attachment is %ux%u "
-                               "of format %u with %u", i, into->res->width0,
-                into->res->height0, into->res->format, into->res->nr_samples,
-                from->width0, from->height0, from->format, from->nr_samples);
-            rc = -1;
-            goto unbind;
-         }
-         texture_written(into);
-         pipe->blit(pipe, &(struct pipe_blit_info){
-            .src = { .resource = from, .level = 0, .format = from->format,
-                     .box = { .x = 0, .y = 0, .z = 0, .width = (int)from->width0,
-                              .height = (int)from->height0, .depth = 1 } },
-            .dst = { .resource = into->res, .level = 0, .format = into->res->format,
-                     .box = { .x = 0, .y = 0, .z = 0, .width = (int)into->res->width0,
-                              .height = (int)into->res->height0, .depth = 1 } },
-            .mask = PIPE_MASK_RGBA,
-            .filter = PIPE_TEX_FILTER_NEAREST,
-         });
-      }
-   }
+   rc = resolve_color_attachments(pipe, draw, why, why_size);
+   if (rc != 0) goto unbind;
    draw_phase_add(5, mark);
 
    /* NOT waited for here.

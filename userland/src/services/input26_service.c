@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include "annibale_input.h"
@@ -69,6 +70,7 @@ extern IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uin
     uint32_t options);
 extern void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef child, uint32_t options);
 extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFIndex value);
+extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double value);
 
 #define HID_CLIENT_SIMPLE               4       /* a client that only sends */
 #define HID_PAGE_DIGITIZER              0x0d
@@ -95,7 +97,7 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define FIELD_ALS_RAW_CH0               0xc0001
 #define FIELD_ALS_RAW_CH1               0xc0002
 #define FIELD_ALS_BRIGHTNESS_CHANGED    0xc0005
-#define FIELD_ALS_ILLUMINANCE           0xc000a
+#define FIELD_ALS_ILLUMINANCE           0xc000b
 #define PROXIMITY_MASK_NEAR             0x41
 
 #define ANNIBALE_SENSORS_DEVICE          "/dev/annibale-sensors"
@@ -120,6 +122,14 @@ struct annibale_sensor_sample {
 	uint8_t  prox_near;
 	uint8_t  source_flags;
 };
+
+struct annibale_environment_snapshot_v1 {
+	struct annibale_sensor_sample sample;
+	uint64_t als_received_at;
+	uint64_t prox_received_at;
+};
+#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V1 _IOR('S', 6, struct annibale_environment_snapshot_v1)
+_Static_assert(sizeof(struct annibale_environment_snapshot_v1) == 48, "environment snapshot ABI");
 
 _Static_assert(sizeof(struct annibale_sensor_sample) == 32, "annibale sensor sample size");
 
@@ -152,6 +162,7 @@ number(int value)
 /* Callback state remains allocated until process exit. */
 struct service {
 	CFMutableDictionaryRef properties;
+	uint32_t sensor_event_type;
 	_Atomic bool opened;
 };
 
@@ -172,10 +183,8 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 #define TOUCH_MODE_WAKE         0xfe
 static _Atomic int touch_mode;
 static _Atomic int prox_detection_mode;
-static _Atomic uint32_t cached_als_lux = 150;
-static _Atomic uint32_t cached_clear_raw = 600;
-static _Atomic uint32_t cached_ir_raw = 120;
-static _Atomic uint32_t cached_prox_near = 0;
+static pthread_mutex_t environment_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct annibale_environment_snapshot_v1 cached_environment;
 
 static IOHIDEventRef
 create_als_event(uint64_t ts, uint32_t lux, uint32_t clear_raw, uint32_t ir_raw)
@@ -188,7 +197,7 @@ create_als_event(uint64_t ts, uint32_t lux, uint32_t clear_raw, uint32_t ir_raw)
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_RAW_CH0, (CFIndex)clear_raw);
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_RAW_CH1, (CFIndex)ir_raw);
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_BRIGHTNESS_CHANGED, 0);
-	IOHIDEventSetIntegerValue(event, FIELD_ALS_ILLUMINANCE, ((CFIndex)lux) << 16);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, lux);
 	return event;
 }
 
@@ -205,14 +214,22 @@ create_prox_event(uint64_t ts, bool near)
 }
 
 static IOHIDEventRef
-service_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service,
+service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service,
     uint32_t type, __unused IOHIDEventRef matching, __unused uint32_t options)
 {
-	if (type == HID_EVENT_TYPE_ALS) {
-		return create_als_event(mach_absolute_time(), cached_als_lux, cached_clear_raw, cached_ir_raw);
+	const struct service *srv = refcon;
+	if (!srv || !srv->sensor_event_type || srv->sensor_event_type != type) {
+		return NULL;
 	}
-	if (type == HID_EVENT_TYPE_PROXIMITY) {
-		return create_prox_event(mach_absolute_time(), cached_prox_near != 0);
+	pthread_mutex_lock(&environment_lock);
+	struct annibale_environment_snapshot_v1 env = cached_environment;
+	pthread_mutex_unlock(&environment_lock);
+	if (type == HID_EVENT_TYPE_ALS && env.als_received_at) {
+		return create_als_event(env.als_received_at, env.sample.als_lux,
+		    env.sample.clear_raw, env.sample.ir_raw);
+	}
+	if (type == HID_EVENT_TYPE_PROXIMITY && env.prox_received_at) {
+		return create_prox_event(env.prox_received_at, env.sample.prox_near != 0);
 	}
 	return NULL;
 }
@@ -236,7 +253,8 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
         if (mode != touch_mode) say("input26: touch detection mode %#x\n", mode);
         touch_mode = mode;
     }
-    if (key && value && CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+    if (srv && srv->sensor_event_type == HID_EVENT_TYPE_PROXIMITY && key && value &&
+        CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
         int mode = 0;
         CFNumberGetValue(value, kCFNumberIntType, &mode);
         if (mode != prox_detection_mode) say("input26: proximity detection mode %#x\n", mode);
@@ -318,6 +336,11 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
 	}
     made->properties = properties;
+    if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_ALS) {
+        made->sensor_event_type = HID_EVENT_TYPE_ALS;
+    } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_PROXIMITY) {
+        made->sensor_event_type = HID_EVENT_TYPE_PROXIMITY;
+    }
     CFRelease(pair);
     CFRelease(pairs);
     CFRelease(name);
@@ -542,9 +565,123 @@ send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
 	CFRelease(event);
 }
 
-/* The ALS service registers late, whenever the kernel sample first carries a real source
- * (hardware I2C, ADSP SSC, or injection), because kernel probing finishes after this process
- * starts and injection happens at arbitrary times. The proximity service stays unconditional. */
+static bool
+read_environment(struct annibale_environment_snapshot_v1 *env, bool als_registered)
+{
+	static int fd = -1;
+	static bool legacy;
+	if (fd < 0) {
+		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
+	}
+	if (fd >= 0 && !legacy) {
+		if (ioctl(fd, ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, env) == 0) {
+			return true;
+		}
+		if (errno != ENOTTY) {
+			if (errno == ENXIO || errno == EBADF) {
+				close(fd);
+				fd = -1;
+				memset(env, 0, sizeof(*env));
+				return true;
+			}
+			return false;
+		}
+		legacy = true;
+	}
+	/* Older kernels expose one timestamp for both channels. Only their
+	 * character-device sample identifies the source of an ALS reading. */
+	if (fd >= 0 && pread(fd, &env->sample, sizeof(env->sample), 0) == sizeof(env->sample)) {
+		uint64_t ts = env->sample.timestamp ? env->sample.timestamp : mach_absolute_time();
+		env->als_received_at = (env->sample.source_flags & SENSOR_SRC_ALS_PUBLISH) ? ts : 0;
+		env->prox_received_at = ts;
+		return true;
+	}
+
+	/* A missing sysctl supplies no update for that channel. */
+	pthread_mutex_lock(&environment_lock);
+	*env = cached_environment;
+	pthread_mutex_unlock(&environment_lock);
+	bool updated = false;
+	int value;
+	size_t size = sizeof(value);
+	if (als_registered && sysctlbyname("kern.annibale.als_lux", &value, &size, NULL, 0) == 0 &&
+	    size == sizeof(value) && value >= 0) {
+		env->sample.als_lux = (uint32_t)value;
+		env->sample.clear_raw = env->sample.als_lux * 4;
+		env->sample.ir_raw = env->sample.als_lux;
+		env->als_received_at = mach_absolute_time();
+		updated = true;
+	}
+	size = sizeof(value);
+	if (sysctlbyname("kern.annibale.prox_near", &value, &size, NULL, 0) == 0 &&
+	    size == sizeof(value) && (value != 0 || legacy || env->prox_received_at)) {
+		env->sample.prox_near = value != 0;
+		env->prox_received_at = mach_absolute_time();
+		updated = true;
+	}
+	return updated;
+}
+
+static void
+poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
+{
+	static uint32_t last_als_lux = UINT32_MAX;
+	static uint32_t last_prox_near = UINT32_MAX;
+	static int last_prox_mode;
+	static IOHIDServiceClientRef als_service;
+	struct annibale_environment_snapshot_v1 env = { 0 };
+	if (!read_environment(&env, als_service != NULL)) {
+		return;
+	}
+
+	pthread_mutex_lock(&environment_lock);
+	cached_environment = env;
+	pthread_mutex_unlock(&environment_lock);
+
+	if (!env.als_received_at) {
+		last_als_lux = UINT32_MAX;
+	} else {
+		if (!als_service) {
+			als_service = make_service_ext(client, "Annibale ambient light sensor",
+			    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ALS, true, false);
+			if (als_service) {
+				say("input26: ALS service registered (source_flags=%#x)\n", env.sample.source_flags);
+			}
+		}
+		if (als_service && env.sample.als_lux != last_als_lux) {
+			IOHIDEventRef ev = create_als_event(env.als_received_at, env.sample.als_lux,
+			    env.sample.clear_raw, env.sample.ir_raw);
+			if (ev) {
+				if (IOHIDVirtualServiceClientDispatchEvent(als_service, ev)) {
+					if (last_als_lux == UINT32_MAX) {
+						say("input26: dispatched initial ALS lux=%u\n", env.sample.als_lux);
+					}
+					last_als_lux = env.sample.als_lux;
+				}
+				CFRelease(ev);
+			}
+		}
+	}
+
+	int mode = prox_detection_mode;
+	if (!mode) {
+		last_prox_mode = 0;
+	}
+	if (!env.prox_received_at) {
+		last_prox_near = UINT32_MAX;
+	} else if (prox_service && (env.sample.prox_near != last_prox_near || (mode && !last_prox_mode))) {
+		IOHIDEventRef ev = create_prox_event(env.prox_received_at, env.sample.prox_near != 0);
+		if (ev) {
+			if (IOHIDVirtualServiceClientDispatchEvent(prox_service, ev)) {
+				say("input26: dispatched proximity near=%u (mode=%#x)\n", env.sample.prox_near, mode);
+				last_prox_near = env.sample.prox_near;
+				last_prox_mode = mode;
+			}
+			CFRelease(ev);
+		}
+	}
+}
+
 static void
 start_sensors_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
 {
@@ -552,84 +689,10 @@ start_sensors_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, I
 	if (!timer) {
 		return;
 	}
-	static int sensors_fd = -1;
-	static uint32_t last_als_lux = UINT32_MAX;
-	static uint32_t last_prox_near = UINT32_MAX;
-	static int last_prox_mode = 0;
-	static IOHIDServiceClientRef als_service = NULL;
-
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
 	    250 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
 	dispatch_source_set_event_handler(timer, ^{
-		struct annibale_sensor_sample sample = { 0 };
-		bool have_sample = false;
-
-		if (sensors_fd < 0) {
-			sensors_fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
-		}
-		if (sensors_fd >= 0) {
-			ssize_t n = pread(sensors_fd, &sample, sizeof(sample), 0);
-			if (n == (ssize_t)sizeof(sample)) {
-				have_sample = true;
-			}
-		}
-		if (!have_sample) {
-			int lux_val = 150, prox_val = 0;
-			size_t sz = sizeof(int);
-			if (sysctlbyname("kern.annibale.als_lux", &lux_val, &sz, NULL, 0) == 0 && lux_val >= 0) {
-				sample.als_lux = (uint32_t)lux_val;
-				sample.clear_raw = sample.als_lux * 4;
-				sample.ir_raw = sample.als_lux;
-				have_sample = true;
-			}
-			sz = sizeof(int);
-			if (sysctlbyname("kern.annibale.prox_near", &prox_val, &sz, NULL, 0) == 0) {
-				sample.prox_near = prox_val ? 1 : 0;
-				have_sample = true;
-			}
-			sample.timestamp = mach_absolute_time();
-		}
-		if (!have_sample) {
-			return;
-		}
-		cached_als_lux = sample.als_lux;
-		cached_clear_raw = sample.clear_raw;
-		cached_ir_raw = sample.ir_raw;
-		cached_prox_near = sample.prox_near;
-
-		if (!als_service && (sample.source_flags & SENSOR_SRC_ALS_PUBLISH) != 0) {
-			als_service = make_service_ext(client, "Annibale ambient light sensor",
-			    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ALS, true, false);
-			if (als_service) {
-				say("input26: ALS service registered (source_flags=%#x)\n", sample.source_flags);
-			}
-		}
-		if (als_service && sample.als_lux != last_als_lux) {
-			IOHIDEventRef ev = create_als_event(sample.timestamp, sample.als_lux,
-			    sample.clear_raw, sample.ir_raw);
-			if (ev) {
-				if (IOHIDVirtualServiceClientDispatchEvent(als_service, ev)) {
-					if (last_als_lux == UINT32_MAX) {
-						say("input26: dispatched initial ALS lux=%u\n", sample.als_lux);
-					}
-					last_als_lux = sample.als_lux;
-				}
-				CFRelease(ev);
-			}
-		}
-		int cur_prox_mode = prox_detection_mode;
-		if (prox_service && (sample.prox_near != last_prox_near || (cur_prox_mode != 0 && last_prox_mode == 0))) {
-			IOHIDEventRef ev = create_prox_event(sample.timestamp, sample.prox_near != 0);
-			if (ev) {
-				if (IOHIDVirtualServiceClientDispatchEvent(prox_service, ev)) {
-					say("input26: dispatched proximity near=%u (mode=%#x)\n",
-					    sample.prox_near, cur_prox_mode);
-					last_prox_near = sample.prox_near;
-				}
-				CFRelease(ev);
-			}
-		}
-		last_prox_mode = cur_prox_mode;
+		poll_environment(client, prox_service);
 	});
 	dispatch_resume(timer);
 }

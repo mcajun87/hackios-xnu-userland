@@ -91,6 +91,7 @@ struct rwa_device {
    unsigned written_buffer_textures, buffer_textures_count;
 
    void *rgb2p_csos[4][3];
+   void *rotation_csos[2];
    uint64_t submit_seq;
    struct rwa_deferred_item *deferred_head;
    struct pipe_resource *fb_bound_res[PIPE_MAX_COLOR_BUFS + 1];

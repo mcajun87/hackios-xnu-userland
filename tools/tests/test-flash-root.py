@@ -128,6 +128,16 @@ static int fake_chdir(const char *p) {
     (void)p;
     return 0;
 }
+static int os_cryptex_grafted;
+static int fake_fsctl(const char *path, unsigned long op, void *data, unsigned options) {
+    (void)path;
+    (void)op;
+    (void)data;
+    (void)options;
+    errno = ENOTTY;
+    return -1;
+}
+#define fsctl fake_fsctl
 #define lstat fake_lstat
 #define stat(p, s) fake_lstat(p, s)
 #define mount fake_mount
@@ -167,7 +177,7 @@ def main():
     start = source.index("#define PATTERN_SIZE")
     end = source.index("/* Same formula as build.sh", start)
     mounts = (root / "userland/src/boot/init_mount.inc").read_text()
-    mount_start = mounts.index("/*\n * Mount a cryptex on")
+    mount_start = mounts.index("struct apfs_graft_req {")
     mount_end = mounts.index("\n}\n", mounts.index("static int\nflash_root(const char *dev)")) + 3
     compiler = shlex.split(os.environ.get("CC", "clang"))
     with tempfile.TemporaryDirectory(prefix="flash-root-test-") as temp:

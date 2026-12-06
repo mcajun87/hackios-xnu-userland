@@ -17,6 +17,7 @@ vertex float4 fbf_vertex(uint vertex_id [[vertex_id]])
 fragment FetchTargets fbf_seed(float4 position [[position]])
 {
     uint2 p = uint2(position.xy);
+    p ^= p >> 6;
     return {half4(p.x & 1, (p.y >> 1) & 1, 0, 1),
             half4(1 - ((p.x >> 1) & 1), p.y & 1, 1, 0)};
 }
@@ -35,4 +36,14 @@ fragment FetchTargets fbf_swap(half4 first [[color(0)]], half4 second [[color(1)
 fragment FetchTargets fbf_wrong_data1(half4 first [[color(0)]])
 {
     return {first, first};
+}
+
+fragment FetchTargets seed_ms(uint s [[sample_id]]) {
+    return {half4(s == 0, s == 1, s == 2, s == 3), half4(s != 0, s != 1, s != 2, s != 3)};
+}
+fragment FetchTargets swap_ms(uint s [[sample_id]], half4 a [[color(0)]], half4 b [[color(1)]]) {
+    return s < 4 ? FetchTargets{b, a} : FetchTargets{a, b};
+}
+fragment half4 extract_ms(float4 p [[position]], texture2d_ms<half, access::read> t [[texture(0)]]) {
+    return t.read(uint2(p.xy), uint(p.x) & 3);
 }

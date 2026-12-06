@@ -19,6 +19,11 @@ static id test_objc_getClass(const char *name)
 }
 #define objc_getClass test_objc_getClass
 #include SCENE_SOURCE
+
+int sb26_boot_arg_present(const char *wanted) {
+    (void)wanted;
+    return 0;
+}
 #undef objc_getClass
 
 static id scene_value, process_value, settings_value, identifier_value, layers_value;

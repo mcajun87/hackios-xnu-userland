@@ -6,7 +6,7 @@
 
 两张 16×12 BGRA8Unorm 纹理采用不同的通道和空间图案，单采样，关闭 fixed blending，scissor 为 `3,2 9×7`。读取全图，包括 scissor 外应保持原值的像素；通道仅使用 0 和 255，逐字节比较，无容差。
 
-以下三个变量组合成 8 个场景，每个场景检查两张纹理的 384 个像素：
+以下三个变量组合成 8 个场景，默认尺寸下每个场景检查两张纹理的 384 个像素：
 
 - 读取 CPU 预填内容，或在同一 encoder 中先 draw 写入图案再读取。
 - DATA0/DATA1 分别写回原附件，或交换写入两个附件。
@@ -16,7 +16,11 @@
 
 探针设置 30 秒执行截止时间，覆盖设备初始化、编译与命令等待。超时通过 `SIGALRM` 输出 `fbfetch-mrt: 30-second deadline exceeded`，随后以 124 退出。124 只记录超时；像素失配使用返回码 1。
 
-该探针覆盖两个 BGRA8 附件及 draw 间的读取顺序。其他格式、fixed blending、MSAA、memoryless 附件、TBDR 路径选择及实际系统 shader 仍需独立检查。Apple GPU 的像素结果用于核对测试语义，A830 的附件绑定与同步结果需要设备运行。
+该探针覆盖两个 BGRA8 附件及 draw 间的读取顺序。其他格式、fixed blending、memoryless 附件及实际系统 shader 仍需独立检查。Apple GPU 的像素结果用于核对测试语义，A830 的附件绑定与同步结果需要设备运行。
+
+加 `--large` 后，画布为 2048×1536，scissor 从 (3, 2) 开始，覆盖 2041×1531。8 组共比较 50,331,648 个像素。每个附件的图案随坐标高位改变，用于核对跨分块读取。K90 实测分别用 `FD_MESA_DEBUG=gmem` 和 `FD_MESA_DEBUG=sysmem` 启动独立进程，并从 Mesa 的 pass times 记录确认实际路径和分块数。
+
+`--msaa4` 创建两个 4× MSAA 附件，按 sample ID 写入互补的通道值，在同一 render encoder 内交换附件，再用 `texture2d_ms.read` 逐样本取值。16×4 网格覆盖全部四个样本索引，共核对 512 个通道值。在 K90 上仅为探针进程设置 `ANNIBALE_MSAA=1`。该模式的 `--wrong-data1` 反例跳过附件交换，预期 512 项失配并返回 1。
 
 ## 2. 宿主构建与原生参考
 

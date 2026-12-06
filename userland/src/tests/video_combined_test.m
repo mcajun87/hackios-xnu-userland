@@ -41,6 +41,8 @@ static BOOL submit(id<MTLCommandBuffer> command) {
         command.error.domain.UTF8String ?: "-",(long)command.error.code);
     return NO;
 }
+#include "video_odd_planes.inc"
+
 int main(int argc,char **argv) { @autoreleasepool { @try {
     setbuf(stdout,NULL); signal(SIGALRM,deadline); alarm(30);
     BOOL native=NO,p010=NO;int libraryArg=1;
@@ -50,7 +52,10 @@ int main(int argc,char **argv) { @autoreleasepool { @try {
         else break;
         libraryArg++;
     }
-    if(libraryArg!=argc-1 || argv[libraryArg][0]=='-') {fprintf(stderr,"usage: video_combined_test [--native] [--p010] LIBRARY.metallib\n");return 2;}
+    BOOL odd = libraryArg == argc-1 && !strcmp(argv[libraryArg],"--odd-planes");
+    if(libraryArg!=argc-1 || (!odd && argv[libraryArg][0]=='-') || (p010 && odd)) {
+        fprintf(stderr,"usage: video_combined_test [--native] [--p010] LIBRARY.metallib | [--native] --odd-planes\n");return 2;
+    }
     id<MTLDevice> device=nil;
     if(native) device=MTLCreateSystemDefaultDevice();
     else {
@@ -71,6 +76,12 @@ int main(int argc,char **argv) { @autoreleasepool { @try {
     }
     id<MTLCommandQueue> queue=[device newCommandQueue]; NSError *error=nil;
     if(!device || !queue)return 2;
+    if(odd) {
+        int nv12 = check_odd_planes(device,queue,false);
+        int p010_status = check_odd_planes(device,queue,true);
+        [queue release]; [device release];
+        return MAX(nv12,p010_status);
+    }
     NSData *data=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[libraryArg]]];
     if(!data.length)return 3;
     dispatch_data_t wrapped=dispatch_data_create(data.bytes,data.length,NULL,DISPATCH_DATA_DESTRUCTOR_DEFAULT);

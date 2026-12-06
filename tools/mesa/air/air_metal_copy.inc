@@ -311,3 +311,87 @@ rwa_texture_copy_nowait(struct rwa_texture *src, unsigned src_level, unsigned sr
    return do_texture_copy(src, src_level, src_slice, src_origin, dst, dst_level, dst_slice,
                           dst_origin, size, false, why, why_size);
 }
+
+/* Framebuffer-only Metal rotation 3. Dispatch in physical IOSurface coordinates so
+ * the shader touches the physical pitch only through a correctly shaped image. */
+static nir_shader *
+rotation_shader(const struct nir_shader_compiler_options *options, bool load)
+{
+   enum pipe_format format = PIPE_FORMAT_B8G8R8A8_UNORM;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
+                                                  "IOSurface rotation %s", load ? "load" : "store");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_images = 2;
+   nir_def *zero = nir_imm_int(&b, 0), *one = nir_imm_int(&b, 1);
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, id, 0), *y = nir_channel(&b, id, 1);
+   nir_def *size = nir_image_size(&b, 2, 32, one, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                                 .format = format);
+   nir_def *width = nir_channel(&b, size, 0), *height = nir_channel(&b, size, 1);
+   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, width), nir_ult(&b, y, height)));
+   nir_def *physical = nir_vec4(&b, x, y, zero, zero);
+   nir_def *logical = nir_vec4(&b, nir_isub(&b, nir_iadd_imm(&b, height, -1), y), x, zero, zero);
+   nir_def *value = nir_image_load(&b, 4, 32, load ? one : zero, load ? physical : logical,
+                                   zero, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                                   .format = format, .dest_type = nir_type_float32);
+   nir_image_store(&b, load ? zero : one, load ? logical : physical, zero, value, zero,
+                   .image_dim = GLSL_SAMPLER_DIM_2D, .format = format,
+                   .src_type = nir_type_float32);
+   nir_pop_if(&b, NULL);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   nir_validate_shader(b.shader, "IOSurface rotation");
+   return b.shader;
+}
+
+int
+rwa_texture_rotate(struct rwa_texture *logical, struct rwa_texture *storage,
+                   bool load, char *why, size_t why_size)
+{
+   RWA_LOCKED;
+   if (!logical || !storage || logical->device != storage->device ||
+       !texture_require_backing(logical, "rotated framebuffer", why, why_size) ||
+       !texture_require_backing(storage, "rotation backing surface", why, why_size))
+      return -1;
+   struct pipe_resource *l = logical->res, *s = storage->res;
+   if (l == s || l->format != PIPE_FORMAT_B8G8R8A8_UNORM || s->format != l->format ||
+       l->target != PIPE_TEXTURE_2D || s->target != PIPE_TEXTURE_2D ||
+       l->nr_samples > 1 || s->nr_samples > 1 || l->last_level || s->last_level ||
+       l->width0 != s->height0 || l->height0 != s->width0 ||
+       !(l->bind & PIPE_BIND_SHADER_IMAGE) || !(s->bind & PIPE_BIND_SHADER_IMAGE)) {
+      say(why, why_size, "rotation requires distinct, transposed BGRA8 2D storage images");
+      return -1;
+   }
+   struct rwa_device *device = logical->device;
+   struct pipe_context *pipe = device->pipe;
+   void **cso = &device->rotation_csos[load];
+   if (!*cso) {
+      nir_shader *nir = rotation_shader(device->nir_options, load);
+      finalize_for_gallium(nir, device->screen);
+      struct pipe_compute_state state = {.ir_type = PIPE_SHADER_IR_NIR, .prog = nir};
+      *cso = pipe->create_compute_state(pipe, &state);
+      if (!*cso) {
+         say(why, why_size, "the GPU would not compile IOSurface rotation");
+         return -1;
+      }
+   }
+   unsigned logical_access = load ? PIPE_IMAGE_ACCESS_WRITE : PIPE_IMAGE_ACCESS_READ;
+   unsigned physical_access = load ? PIPE_IMAGE_ACCESS_READ : PIPE_IMAGE_ACCESS_WRITE;
+   struct pipe_image_view images[] = {
+      {.resource = l, .format = l->format, .access = logical_access, .shader_access = logical_access},
+      {.resource = s, .format = s->format, .access = physical_access, .shader_access = physical_access},
+   };
+   unsigned barriers = PIPE_BARRIER_FRAMEBUFFER | PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE;
+   pipe->memory_barrier(pipe, barriers);
+   pipe->bind_compute_state(pipe, *cso);
+   pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 2, 0, images);
+   struct pipe_grid_info grid = {.work_dim = 2, .block = {8, 8, 1},
+      .grid = {DIV_ROUND_UP(s->width0, 8), DIV_ROUND_UP(s->height0, 8), 1}};
+   pipe->launch_grid(pipe, &grid);
+   pipe->memory_barrier(pipe, barriers);
+   pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 0, 2, NULL);
+   pipe->bind_compute_state(pipe, NULL);
+   texture_written(load ? logical : storage);
+   return 0;
+}

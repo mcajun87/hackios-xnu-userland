@@ -241,6 +241,12 @@ TARGETS = [
         "flags": ["-O1", "-fobjc-arc", "-framework", "Foundation", "-framework", "AVFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox"],
     },
     {
+        "name": "video_encode_test",
+        "type": "exe",
+        "sources": ["src/tests/video_encode_test.m"],
+        "flags": ["-O1", "-fobjc-arc", "-framework", "Foundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox"],
+    },
+    {
         "name": "video_player_test",
         "type": "exe",
         "sources": ["src/tests/video_player_test.m"],

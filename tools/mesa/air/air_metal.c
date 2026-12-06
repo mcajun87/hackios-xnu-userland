@@ -514,6 +514,10 @@ rwa_device_close(struct rwa_device *device)
    rwa_deferred_drain_locked(device);
    state_release(device);
    rgb2p_device_close(device);
+   for (unsigned i = 0; i < ARRAY_SIZE(device->rotation_csos); i++) {
+      if (device->rotation_csos[i])
+         device->pipe->delete_compute_state(device->pipe, device->rotation_csos[i]);
+   }
    rwa_vertex_cso_cache_destroy(device);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
