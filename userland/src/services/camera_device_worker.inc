@@ -3,6 +3,8 @@
 
 #define M2_AE_TRACE_TRIGGER     "/private/var/tmp/m2-camtrace"
 #define M2_AE_TRACE_FRAMES      600u
+#define PREVIEW_TRACE_TRIGGER   "/private/var/tmp/annibale-preview-trace"
+#define PREVIEW_TRACE_FRAMES    1024u
 
 /*
  * The scene's light as the cameras' tuning measures it (Qualcomm's lux index, higher is darker): about
@@ -345,6 +347,32 @@ flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const 
 	    (f->exposure_lines != meter->lines || f->gain != meter->gain);
 }
 
+static kern_return_t
+worker_set_realtime(const mach_timebase_info_data_t *tb, uint32_t fps_milli)
+{
+	if (tb == NULL || tb->numer == 0 || tb->denom == 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	uint64_t period_ns = fps_milli >= 1000u ? (1000000000000ULL / fps_milli) : 33333333ULL;
+	if (period_ns < 8000000ULL) {
+		period_ns = 8000000ULL;
+	} else if (period_ns > 50000000ULL) {
+		period_ns = 50000000ULL;
+	}
+	uint64_t period = (period_ns * tb->denom) / tb->numer;
+	thread_time_constraint_policy_data_t policy = {
+		.period = (uint32_t)period,
+		.computation = (uint32_t)((period * 2ULL) / 3ULL),
+		.constraint = (uint32_t)((period * 9ULL) / 10ULL),
+		.preemptible = TRUE,
+	};
+	mach_port_t self = mach_thread_self();
+	kern_return_t kr = thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY,
+	    (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+	mach_port_deallocate(mach_task_self(), self);
+	return kr;
+}
+
 static void *
 worker(void *context)
 {
@@ -386,10 +414,20 @@ worker(void *context)
 	uint32_t pace_frames = 0, skipped = 0, last_sequence = 0;
 	/* the shutter's window: a photograph asked for arms the frames' spacing one line a frame */
 	unsigned pace_armed = 0, wanted = 0;
+	struct preview_timing *timings = NULL;
+	uint64_t timing_count = 0;
+	if (access(PREVIEW_TRACE_TRIGGER, F_OK) == 0) {
+		timings = calloc(PREVIEW_TRACE_FRAMES, sizeof(*timings));
+		if (timings) say("preview_worker qos=%u", (unsigned)qos_class_self());
+	}
 	unsigned ae_trace_left = 0;
 	int ae_trace_torch = -1;
 
 	mach_timebase_info(&tb);
+	kern_return_t rt_kr = worker_set_realtime(&tb, profile.fps_milli);
+	if (rt_kr != KERN_SUCCESS) {
+		say("worker: realtime policy failed (%d)", (int)rt_kr);
+	}
 	isp_init(&isp);
 	/*
 	 * The rigging's orientation switches, once a stream start (camera_device_orient.inc): the front
@@ -430,7 +468,15 @@ worker(void *context)
 
 		const struct annibale_camera_frame *f = (const void *)buffer;
 		uint64_t now = mach_absolute_time();
+		struct preview_timing *timing = NULL;
+		if (timings != NULL) {
+			timing = &timings[timing_count++ % PREVIEW_TRACE_FRAMES];
+			*timing = (struct preview_timing) {
+				.sequence = f->sequence, .sensor = f->time, .received = now, .frame_lines = f->frame_lines,
+			};
+		}
 
+		worker_stamp(timing, WORKER_RECEIVED, now);
 		if (got != 0 && now - got > longest) {
 			longest = now - got;
 		}
@@ -466,9 +512,11 @@ worker(void *context)
 
 		uint64_t mark[5];
 
+		worker_stamp(timing, METER_BEGIN, 0);
 		isp_measure(&isp, f, raw, &st);
 		isp_awb(&isp, &st);
 		mark[0] = mach_absolute_time();
+		worker_stamp(timing, METER_DONE, mark[0]);
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
@@ -490,10 +538,12 @@ worker(void *context)
 		isp.bias = s->exposure_bias / 256.0f;
 		pthread_mutex_unlock(&s->lock);
 		mark[1] = mach_absolute_time();
+		worker_stamp(timing, TUNE_DONE, mark[1]);
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
 		mark[2] = mach_absolute_time();
+		worker_stamp(timing, EXPOSURE_DONE, mark[2]);
 		if (ae_trace_left > 0) {
 			uint32_t torch = 0;
 			int torch_level = -1;
@@ -511,6 +561,7 @@ worker(void *context)
 				ae_trace_torch = -1;
 			}
 		}
+		worker_stamp(timing, AE_TRACE_DONE, 0);
 		bool af_now, af_locked;
 		float af_win[4];
 		pthread_mutex_lock(&s->lock);
@@ -529,8 +580,10 @@ worker(void *context)
 			af.state = AF_STEADY;
 			af.now = true;
 		}
+		worker_stamp(timing, FOCUS_BEGIN, 0);
 		af_frame(device, &af, f, raw, pd_raw, af_win, af_locked);
 		mark[3] = mach_absolute_time();
+		worker_stamp(timing, FOCUS_DONE, mark[3]);
 		s->frames++;
 
 		int64_t focus_cmdid;
@@ -560,7 +613,9 @@ worker(void *context)
 			s->metadata = CFRetain(metadata);
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
+		worker_stamp(timing, METADATA_DONE, 0);
 		pthread_mutex_lock(&s->lock);
+		worker_stamp(timing, LOCK_ACQUIRED, 0);
 		/* a rise is a shutter just asked for, read on the way in: a lone photograph is asked for and given within one pass */
 		if (s->stills_wanted > wanted) {
 			pace_armed = 15;        /* (~500 ms at 30 frames a second: both photographs' renders are inside) */
@@ -615,7 +670,8 @@ worker(void *context)
 					gave_still = true;
 				}
 			} else {
-				deliver(s, out, &isp, f, raw, metadata);
+				deliver(s, out, &isp, f, raw, metadata,
+				    timing != NULL && strcmp(out->name, "PrimaryScaler") == 0 ? timing : NULL);
 			}
 		}
 		mark[4] = mach_absolute_time();
@@ -693,6 +749,36 @@ worker(void *context)
 	pthread_mutex_unlock(&s->lock);
 	if (s->state == CAM_STREAM_ACTIVE) {
 		s->state = CAM_STREAM_FAULTED;
+	}
+	if (timings != NULL) {
+		double us = (double)tb.numer / tb.denom / 1000;
+		uint64_t first = timing_count > PREVIEW_TRACE_FRAMES ? timing_count - PREVIEW_TRACE_FRAMES : 0;
+		for (uint64_t i = first; i < timing_count; i++) {
+			const struct preview_timing *t = &timings[i % PREVIEW_TRACE_FRAMES];
+			say("preview_us seq=%llu fll=%u sensor=%.0f received=%.0f begin=%.0f end=%.0f prepare=%.0f render_begin=%.0f render_end=%.0f",
+			    t->sequence, t->frame_lines, t->sensor * us, t->received * us,
+			    t->handler_begin * us, t->handler_end * us, t->prepare * us,
+			    t->render_begin * us, t->render_end * us);
+			if (t->prepare == 0) continue;
+			static const char *const labels[] = {
+				"setup", "meter", "tune", "exposure", "ae_trace", "af_config",
+				"focus", "metadata", "stream_lock", "select_output",
+			};
+			_Static_assert(sizeof(labels) / sizeof(labels[0]) == WORKER_STEPS - 1, "worker stage count");
+			char stages[300];
+			size_t used = 0;
+			for (unsigned j = 1; j < WORKER_STEPS; j++) {
+				struct worker_stamp a = t->worker[j - 1], b = t->worker[j];
+				long long cpu = a.cpu && b.cpu >= a.cpu ? (long long)((b.cpu - a.cpu) / 1000) : -1;
+				int n = snprintf(stages + used, sizeof(stages) - used, " %s=%.0f/%lld",
+				    labels[j - 1], (b.wall - a.wall) * us, cpu);
+				if (n < 0 || (size_t)n >= sizeof(stages) - used) break;
+				used += (size_t)n;
+			}
+			stages[used] = 0;
+			say("worker_us seq=%llu sensor=%.0f%s", t->sequence, t->sensor * us, stages);
+		}
+		free(timings);
 	}
 	say("the frames stopped (%llu)", s->frames);
 	return NULL;
